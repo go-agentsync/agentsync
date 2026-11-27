@@ -24,10 +24,30 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+)
+
+// MaxResourceLen bounds the resource a lease may name, and MaxLeaseFile bounds
+// the file it is read from.
+//
+// ⛔ A LEASE FILE IS UNTRUSTED INPUT. Any of the sessions sharing this machine
+// can write one, and every claim and every gate reads them ALL -- so the cost
+// of a hostile resource is paid by everybody else's next claim, not by the
+// session that wrote it. That is the whole shape of the denial here: no
+// privilege is needed, only a file in a directory everyone already writes to.
+//
+// 512 bytes is far past any repository this fleet names (the longest live row
+// is under 60) and still leaves room for a remote URL with a user and a host.
+// 64 KiB is the file: a lease is a dozen short fields, so anything larger is
+// not a lease that got big, it is something else.
+const (
+	MaxResourceLen = 512
+	MaxLeaseFile   = 64 << 10
 )
 
 // Lease is what a holder writes down about itself, so a later reader can decide
@@ -163,8 +183,22 @@ var normalizeStep = normalizeOnce
 
 func normalizeOnce(resource string) string {
 	s := strings.TrimSpace(resource)
-	for _, scheme := range []string{"https://", "http://", "ssh://", "git://"} {
-		s = strings.TrimPrefix(s, scheme)
+	// ⛔ STRIP EVERY LEADING SCHEME HERE, not one per outer pass. Written as a
+	// single TrimPrefix each, `https://https://…/o/r` lost one scheme per call
+	// to Normalize's fixpoint loop, and each call copied the whole string: 128
+	// KiB of repeated schemes did not finish in 10 s, measured, while a lease
+	// file holding it is one write away for any session on this machine and is
+	// re-read by every claim and every gate. The loop here ends because each
+	// turn removes at least one character.
+	for {
+		cut := s
+		for _, scheme := range []string{"https://", "http://", "ssh://", "git://"} {
+			cut = strings.TrimPrefix(cut, scheme)
+		}
+		if cut == s {
+			break
+		}
+		s = cut
 	}
 	// An SSH remote carries a user in front of the host, in either of the two
 	// shapes git uses: "user@host:owner/repo" and "user@host/owner/repo". The
@@ -261,6 +295,55 @@ func dashNames(dashed, qualified string) bool {
 		return false
 	}
 	return dashed == owner+"-"+repo
+}
+
+// Display makes a string another session wrote safe to put on a terminal and
+// into the text a gate hands to a model.
+//
+// ⛔ WHO WRITES THIS TEXT. `Owner`, `Resource` and `Note` come out of a lease
+// file, and a lease file is written by one of the ~25 sessions sharing this
+// machine, from its own environment. Printed raw, an escape sequence in a name
+// repaints the refusal that quotes it -- a holder can make `claims` show a
+// deadline that is not the one in the file -- and a newline forges a whole
+// line of a listing whose shape readers trust. The gate's notices are worse
+// than cosmetic: they are read by ANOTHER SESSION'S MODEL, so a name is a
+// place to write instructions.
+//
+// What it does NOT do is reject: a refusal that cannot be printed is a session
+// unable to learn who holds what, so every rune a terminal would act on is
+// made visible instead, and the result is still recognisably the name. The
+// bound is on length, because an owner's name is not bounded anywhere else.
+func Display(s string) string {
+	const max = 200
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n == max {
+			b.WriteString("…")
+			break
+		}
+		n++
+		switch {
+		case r == '\t':
+			b.WriteString("\\t")
+		case r == '\n':
+			b.WriteString("\\n")
+		case r == '\r':
+			b.WriteString("\\r")
+		case unicode.IsControl(r), isBidiOverride(r), r == unicode.ReplacementChar:
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// isBidiOverride reports the runes that reorder the text around them. They are
+// not control characters to unicode.IsControl, and they are how a name is made
+// to read as something else entirely.
+func isBidiOverride(r rune) bool {
+	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200f || r == 0x200e
 }
 
 // SameRepository reports whether two NORMALISED keys name one repository under
@@ -364,6 +447,9 @@ func (s Store) Acquire(resource, owner, note string, ttl time.Duration) (Lease, 
 // AcquireKeep is Acquire with a reason the lease should survive a successful
 // publish (see ReleaseUnlessKept).
 func (s Store) AcquireKeep(resource, owner, note, keep string, ttl time.Duration) (Lease, error) {
+	if len(resource) > MaxResourceLen {
+		return Lease{}, fmt.Errorf("resource of %d bytes: no repository is named this, and every session reads every lease (limit %d)", len(resource), MaxResourceLen)
+	}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return Lease{}, err
 	}
@@ -468,7 +554,7 @@ func (s Store) write(p string, l Lease) (Lease, error) {
 }
 
 func (s Store) read(p string) (Lease, error) {
-	b, err := os.ReadFile(p)
+	b, err := readAtMost(p, MaxLeaseFile)
 	if err != nil {
 		return Lease{}, err
 	}
@@ -479,7 +565,41 @@ func (s Store) read(p string) (Lease, error) {
 	if l.Resource == "" || l.Owner == "" {
 		return Lease{}, errors.New("lease: incomplete record")
 	}
+	if len(l.Resource) > MaxResourceLen {
+		// ⛔ Not "truncate and carry on": a resource this long names nothing,
+		// and the readers of this record are every other session. A torn or
+		// hostile file is already handled the same way everywhere above -- it
+		// is not a holder -- so this joins that path rather than inventing one.
+		return Lease{}, fmt.Errorf("lease: resource of %d bytes exceeds %d", len(l.Resource), MaxResourceLen)
+	}
 	return l, nil
+}
+
+// readAtMost reads p and refuses it past limit, rather than letting one file in
+// a shared directory decide how much memory every reader of that directory
+// spends. The file is opened once and read with one extra byte asked for, so
+// "exactly at the limit" is told from "larger than it" without a second stat --
+// which a writer could have changed in between anyway.
+// readAll is io.ReadAll; a test replaces it, because a read that fails PART
+// WAY through an open regular file is the case this error path exists for and
+// no input can provoke it here -- the same reason statFile and normalizeStep
+// are vars.
+var readAll = io.ReadAll
+
+func readAtMost(p string, limit int64) ([]byte, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := readAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("lease: %s is larger than %d bytes", filepath.Base(p), limit)
+	}
+	return b, nil
 }
 
 // Release drops the lease if we hold it, and reports whether there was one to

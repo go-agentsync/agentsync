@@ -184,11 +184,18 @@ func projectSlug(dir string) string {
 }
 
 // short trims a session UUID for display. The full value stays in the lease.
+//
+// ⛔ It is also where an owner's name is made SAFE to print, because it is the
+// one path every owner takes on its way to a terminal -- a refusal, a listing,
+// and the notices a gate hands to another session's model. The name comes out
+// of a file some other session wrote, so it carries whatever that session's
+// environment held. Sanitising at each print site instead would be a rule to
+// remember at every new one; this is the funnel.
 func short(o string) string {
 	if len(o) == 36 && strings.Count(o, "-") == 4 {
-		return o[:8]
+		return lease.Display(o[:8])
 	}
-	return o
+	return lease.Display(o)
 }
 
 func store() lease.Store {
@@ -1015,7 +1022,7 @@ func claims(args []string) error {
 		if l.Owner == me {
 			mine = "  (this session)"
 		}
-		fmt.Printf("%-8s %-42s %s until %s%s\n", state, l.Resource, short(l.Owner), l.Expires.Format("15:04:05"), mine)
+		fmt.Printf("%-8s %-42s %s until %s%s\n", state, lease.Display(l.Resource), short(l.Owner), l.Expires.Format("15:04:05"), mine)
 		if state == "held" {
 			fmt.Printf("         %s\n", describe(l, now, idleLimit()))
 		}

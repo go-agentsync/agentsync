@@ -391,6 +391,31 @@ sessions that ask, and cannot stop one that does not. That is precisely why
 `mem-verify` repairs rather than trusts, and why a lease expires rather than
 waiting for a release that a dead session will never send.
 
+## A lease file is untrusted input
+
+Being advisory has a second consequence, and it is not about honesty: the
+claims directory is **written by every session on this machine**, and every
+claim and every gate reads all of it. So the cost of what one session writes
+there is paid by everybody else's next claim, and no privilege is needed to
+write it — only a file in a directory everyone already uses.
+
+Three bounds follow, and each one is read-side, because checking on the way in
+proves nothing about a file that was never written through this tool:
+
+- **Work is linear in the input.** `Normalize` strips every leading scheme in
+  one pass. Written as one strip per pass of its fixpoint loop, 128 KiB of
+  repeated `https://` did not finish in 10 seconds — measured — and that is the
+  whole fleet stalled on one file.
+- **A resource is at most 512 bytes and a lease file at most 64 KiB.** Past
+  either, the record is not a holder: it blocks nobody and no gate decides on
+  it, exactly like the torn file the reader already tolerates.
+- **Holder text is spelled out before it is printed.** `Owner`, `Resource` and
+  `Note` are chosen by another session and land in refusals, in `claims`, and
+  in the notices the gate hands to *another session's model*. An escape
+  sequence in a name rewrites the deadline a reader sees; a newline forges a
+  row. `lease.Display` makes every such rune visible, including the
+  right-to-left overrides that are invisible in a diff.
+
 ## `.` is the worst resource name there is
 
 It reads as "here" and behaves as **one global lock**. Every session's `.` is a

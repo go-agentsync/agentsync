@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- ⛔ **A lease file is untrusted input, and it was being read as if it were
+  ours.** Three findings from an adversarial security review of v0.14.0, all
+  with the same shape: the shared claims directory is written by every session
+  on this machine, and the *cost* of what one session writes there is paid by
+  everybody else's next claim.
+  - **A repeated scheme made `Normalize` quadratic — reproduced here, not
+    inferred.** `strings.Repeat("https://", n) + "o/r"` stripped one prefix per
+    pass of the fixpoint loop while each pass copied the whole string: 128 KiB
+    of schemes **did not finish in 10 s**, and every claim and every gate
+    normalises every lease it finds, so one such file stalls the fleet. All
+    leading schemes are stripped in one pass now; the same input returns in
+    0.00 s. No privilege was needed for this — only a file in a directory
+    everyone already writes to.
+  - **Both bounds are read-side.** A resource is capped at 512 bytes and a
+    lease file at 64 KiB, *on the way in as well as on the way out*: refusing
+    an absurd resource in `Acquire` proves nothing, because the file can be
+    written straight into the directory. A file that breaks either bound is
+    treated as what it already is elsewhere — not a holder — so it blocks
+    nobody and no gate decides on it.
+  - **A holder's name can no longer repaint the line that quotes it.** `Owner`,
+    `Resource` and `Note` are text another session chose, printed into
+    refusals, into `claims`, and into the notices the gate hands to **another
+    session's model**. An escape sequence there rewrites the deadline a reader
+    sees; a newline forges a row of a listing whose shape readers trust.
+    `lease.Display` spells out every rune a terminal would act on, including
+    the bidi overrides that are invisible in a diff, and `short` — the one path
+    every owner takes to a terminal — is where it is applied, so a new print
+    site cannot forget it.
+
 - **The clone directory is the same repository** (#23). `go-gitsafe/gitsafe` and
   `go-gitsafe-gitsafe` were two leases, and on 2026-11-22 they were held *at the
   same time, by two different sessions*, each believing it had coordinated — a
