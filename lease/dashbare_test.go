@@ -81,8 +81,65 @@ func TestDashedBare(t *testing.T) {
 			t.Errorf("dashedBare(%q, %q) = %v, want %v", tc.dashed, tc.bare, got, tc.want)
 		}
 	}
-	if !SameRepository("go-gitsafe-gitsafe", "gitsafe") || !SameRepository("gitsafe", "go-gitsafe-gitsafe") {
-		t.Error("SameRepository must know the clone directory and the bare name")
+	if SameRepository("go-gitsafe-gitsafe", "gitsafe") || SameRepository("tex", "go-tex") {
+		t.Error("SameRepository must not use the suffix test: it deletes state")
+	}
+}
+
+// Review of #57: winning the bare name must not delete a place held for the
+// organisation whose name merely ends in it.
+func TestLeavingTheBareNameKeepsAPlaceForAnOrganisationEndingInIt(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	s, _ := clocked(t, t0)
+	if _, err := s.Acquire("go-tex/other", "h", "", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	mustWait(t, s, "go-tex", "bob", t0.Add(time.Hour))
+	mustWait(t, s, "go-agentsync-agentsync-fifo", "bob", t0.Add(time.Hour))
+	if err := s.Leave("tex", "bob"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Leave("fifo", "bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Release("go-tex/other", "h"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Acquire("go-tex", "carol", "", time.Minute)
+	wantQueued(t, err, "bob")
+	_, err = s.Acquire("go-agentsync-agentsync-fifo", "carol", "", time.Minute)
+	wantQueued(t, err, "bob")
+}
+
+// The organisation holds, its clone directory is claimed (and the other way
+// round); go-tex and go-texinfo stay apart.
+func TestAnOrganisationBlocksItsCloneDirectory(t *testing.T) {
+	for _, order := range [][2]string{
+		{"go-gitsafe", "go-gitsafe-gitsafe"},
+		{"go-gitsafe-gitsafe", "go-gitsafe"},
+	} {
+		s := store(t, time.Unix(1000, 0))
+		if _, err := s.Acquire(order[0], "alice", "", time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		var held *Held
+		if _, err := s.Acquire(order[1], "bob", "", time.Hour); !errors.As(err, &held) {
+			t.Errorf("alice holds %s, bob claiming %s got %v; want a refusal", order[0], order[1], err)
+		}
+	}
+	for _, tc := range []struct {
+		org, dashed string
+		want        bool
+	}{
+		{"go-tex", "go-texinfo", false},
+		{"", "-x", false},
+		{"go-tex", "go-tex-", false},
+		{"go/tex", "go/tex-engine", false},
+		{"go-tex", "go/tex-engine", false},
+	} {
+		if dashedOrg(tc.org, tc.dashed) != tc.want {
+			t.Errorf("dashedOrg(%q, %q) = %v, want %v", tc.org, tc.dashed, !tc.want, tc.want)
+		}
 	}
 }
 

@@ -287,6 +287,19 @@ func dashedBare(dashed, bare string) bool {
 	return len(dashed) > len(bare)+1 && strings.HasSuffix(dashed, "-"+bare)
 }
 
+// dashedOrg is the other half, for BLOCKING only (never SameRepository or
+// Leave, which delete state): the organisation org is a whole-segment dash
+// prefix of the one-segment name dashed ("go-gitsafe" and "go-gitsafe-gitsafe").
+// An organisation encloses its repositories, and the clone directory is one of
+// them. It over-blocks the same way (an org "go" against "go-tex"); accepted.
+// "go-tex" and "go-texinfo" stay apart: the prefix must be followed by a dash.
+func dashedOrg(org, dashed string) bool {
+	if org == "" || strings.Contains(org, "/") || strings.Contains(dashed, "/") {
+		return false
+	}
+	return len(dashed) > len(org)+1 && strings.HasPrefix(dashed, org+"-")
+}
+
 // SameRepository reports whether two NORMALISED keys name one repository under
 // the spellings this machine produces: the qualified `owner/repo`, the bare
 // `repo`, and the clone directory `owner-repo`. It is symmetric, and it is
@@ -302,7 +315,7 @@ func dashedBare(dashed, bare string) bool {
 func SameRepository(a, b string) bool {
 	return a == b ||
 		bareNames(a, b) || bareNames(b, a) ||
-		dashNames(a, b) || dashNames(b, a) || dashedBare(a, b) || dashedBare(b, a)
+		dashNames(a, b) || dashNames(b, a)
 }
 
 // overlapping reports a live lease that encloses this resource or sits inside
@@ -357,7 +370,8 @@ func (s Store) overlapping(target, key, owner string, now time.Time) *Lease {
 // would be refused as Held cannot jump the line either.
 func overlaps(a, b string) bool {
 	return covers(a, b) || covers(b, a) || bareNames(a, b) || bareNames(b, a) ||
-		dashNames(a, b) || dashNames(b, a) || dashedBare(a, b) || dashedBare(b, a)
+		dashNames(a, b) || dashNames(b, a) || dashedBare(a, b) || dashedBare(b, a) ||
+		dashedOrg(a, b) || dashedOrg(b, a)
 }
 
 // path maps a resource to a file name. The resource is normalised first, so two
@@ -601,7 +615,7 @@ func (s Store) Covering(resource string) ([]Lease, error) {
 		// directory ("go-gitsafe-gitsafe") covers a publish into the repository
 		// it is a checkout of. The other direction would be a lease on the
 		// repository covering a question about a directory, which no gate asks.
-		if covers(k, key) || bareNames(k, key) || dashNames(k, key) || dashedBare(k, key) {
+		if covers(k, key) || bareNames(k, key) || dashNames(k, key) {
 			out = append(out, l)
 		}
 	}
