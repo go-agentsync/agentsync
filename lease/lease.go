@@ -46,6 +46,12 @@ type Lease struct {
 	// Keep is the reason the holder wants the lease to survive a successful
 	// publish. Without it a ghmerge/ghrelease that succeeds releases the lease.
 	Keep string `json:"keep,omitempty"`
+	// Renewals counts how many times in a row the holder renewed its own lease
+	// while another session was waiting in line for it. It is what lets `claims`
+	// say that a holder keeps renewing past a queue; it restarts at zero when the
+	// line is empty at a renewal, and with every new holder. Nothing is ever
+	// revoked because of it.
+	Renewals int `json:"renewals,omitempty"`
 }
 
 // LastActive is when the holder last acted on the lease.

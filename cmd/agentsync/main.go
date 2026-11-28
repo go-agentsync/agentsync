@@ -35,6 +35,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-agentsync/agentscope/names"
 	"github.com/go-agentsync/agentsync/lease"
 )
 
@@ -106,6 +107,33 @@ func owner() string {
 	h, _ := os.Hostname()
 	return "unidentified-" + h
 }
+
+// lookupReach resolves the name SendMessage reaches a session by. It is
+// agentscope's resolver, imported as a library -- not a shelled-out
+// `agentscope` -- and replaceable so a test can answer what this machine's
+// registry will not.
+var lookupReach = func(session string) (names.Reach, error) {
+	return names.Lookup(filepath.Join(home(), ".claude"), session)
+}
+
+// handoverHint is what a refused or long-queued session should read next: the
+// holder is who the blocked work goes to (memory
+// hand-blocked-work-to-the-lease-holder), and the name is the exact `to` of
+// SendMessage. A name that cannot be resolved is printed as unresolved, never
+// guessed from the lease note or the session id.
+func handoverHint(holder string) string {
+	r, err := lookupReach(holder)
+	hint := fmt.Sprintf("hand the work to %s: SendMessage with worktree path + full SHA + steps "+
+		"(memory hand-blocked-work-to-the-lease-holder)", r)
+	if err != nil && !names.IsMissing(err) {
+		hint += fmt.Sprintf("\n         (the session registry could not be read: %v)", err)
+	}
+	return hint
+}
+
+// defaultHintAfter is how long a `claim --wait` queues behind a live holder before it
+// prints the hand-over hint; AGENTSYNC_HINT_AFTER overrides it.
+const defaultHintAfter = 5 * time.Minute
 
 // memoryIndex locates the MEMORY.md of the session running this command.
 //
@@ -710,8 +738,10 @@ func waitAcquire(s lease.Store, resource, owner, note string, ttl, wait, every t
 // (agentsync#33, variant c: a background `claim --wait` outliving its run).
 func waitAcquireFor(s lease.Store, resource, owner, note, keep string, ttl, wait, every time.Duration,
 	now func() time.Time, sleep func(time.Duration), out io.Writer, wanted func() error) (lease.Lease, error) {
-	stop := now().Add(wait)
-	announced := false
+	start := now()
+	stop := start.Add(wait)
+	hintAfter := envDuration("AGENTSYNC_HINT_AFTER", defaultHintAfter)
+	announced, hinted := false, false
 	for attempts := 1; ; attempts++ {
 		if wanted != nil {
 			if err := wanted(); err != nil {
@@ -759,6 +789,12 @@ func waitAcquireFor(s lease.Store, resource, owner, note, keep string, ttl, wait
 			fmt.Fprintf(out, "         in line: %d session(s) ahead of you, first come first served\n", before)
 			fmt.Fprintf(out, "         retrying every %s until %s\n", every, stop.Format("15:04:05"))
 			announced = true
+		}
+		// Said ONCE, after hintAfter: still in line behind a live holder is when
+		// waiting stops being the better move than asking the holder.
+		if !hinted && held != nil && now().Sub(start) >= hintAfter {
+			fmt.Fprintf(out, "         still in line after %s; %s\n", hintAfter, handoverHint(held.By.Owner))
+			hinted = true
 		}
 		if now().Add(every).After(stop) {
 			return lease.Lease{}, err
@@ -898,6 +934,7 @@ func claim(args []string) error {
 			if held.By.Note != "" {
 				fmt.Printf("         %q\n", held.By.Note)
 			}
+			fmt.Printf("         %s\n", handoverHint(held.By.Owner))
 		case err != nil:
 			return err
 		default:
@@ -1057,6 +1094,7 @@ func release(args []string) error {
 func claims(args []string) error {
 	fs := newFlags("claims")
 	all := fs.Bool("all", false, "show expired leases too — they are history, not holds")
+	renewals := fs.Int("renewals", defaultRenewalWarn, "warn when a holder has renewed more than this many times in a row while a queue waits")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -1095,6 +1133,12 @@ func claims(args []string) error {
 			fmt.Printf("         in line: unreadable (%v)\n", qerr)
 		} else if len(q) > 0 {
 			fmt.Printf("         in line: %s\n", lineText(q))
+			// ⛔ A WARNING, never a revocation: a holder that renews past a queue
+			// may be mid-merge. It is the reader's cue to ask the holder.
+			if state == "held" && renewalWarning(l, q, *renewals) {
+				fmt.Printf("         WARNING  renewed %d times in a row while %d session(s) wait (limit %d); "+
+					"nothing is revoked -- %s\n", l.Renewals, len(q), *renewals, handoverHint(l.Owner))
+			}
 		}
 	}
 	// ⛔ A line with no lease row above it is printed too: a FREE resource that
@@ -1117,6 +1161,21 @@ func claims(args []string) error {
 		fmt.Println("nothing is held right now.")
 	}
 	return nil
+}
+
+// defaultRenewalWarn is K: the number of renewals past a waiting queue after
+// which `claims` says so.
+const defaultRenewalWarn = 3
+
+// renewalWarning reports whether holder l has renewed more than k times in a row
+// while somebody else waits in line q.
+func renewalWarning(l lease.Lease, q []lease.Waiter, k int) bool {
+	for _, w := range q {
+		if w.Owner != l.Owner {
+			return l.Renewals > k
+		}
+	}
+	return false
 }
 
 func lineText(q []lease.Waiter) string {
