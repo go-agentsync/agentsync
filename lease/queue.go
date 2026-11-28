@@ -178,6 +178,13 @@ func (s Store) place(resource, owner string, until, now time.Time) error {
 // ⛔ But NOT what encloses it (review of #53, round 3): a session waiting for
 // the organisation go-x that claimed go-x/a lost its place for go-x, which
 // getting go-x/a did not give it.
+//
+// ⛔ dashedBare is deliberately NOT part of SameRepository (review of #57): it
+// is a suffix test that also matches an organisation ("go-tex" vs "tex"), and
+// Leave deletes state. The accepted consequence: a session that waits as `o-r`
+// and wins as the bare `r` leaves its `o-r` place to lapse at its Until (at
+// most 10 minutes). waitAcquire waits and claims under one spelling, so this
+// is rare.
 func (s Store) Leave(resource, owner string) error {
 	own := s.queuePath(resource)
 	if err := s.leaveIn(own, owner); err != nil {

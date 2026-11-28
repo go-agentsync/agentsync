@@ -264,6 +264,29 @@ func dashNames(dashed, qualified string) bool {
 	return dashed == owner+"-"+repo
 }
 
+// dashedBare reports whether dashed (one segment) is a clone directory of the
+// repository whose bare name is bare: dashed ends in "-"+bare, with something
+// before it. "go-gitsafe-gitsafe" and "gitsafe" (#56).
+//
+// ⛔ dashNames cannot decide this pair: the lease on the dashed spelling is the
+// ONLY key there is, so there is no qualified `o/r` to match, and a store-backed
+// match would have nothing to find. What is left is a suffix test, and it is
+// chosen knowing what it costs: it over-blocks when the tail is a worktree
+// TOPIC ("go-agentsync-agentsync-fifo" against a bare "fifo", or the org
+// "go-tex" against a repository "tex"). That false conflict is accepted. A
+// conflict only tells a session to go and read `claims`; the opposite error --
+// two sessions in one repository, each sure it coordinated -- is the failure
+// this tool exists to prevent, and it cannot be seen afterwards. The dashed
+// name is still never SPLIT (no owner is invented): only its tail is compared,
+// by whole dash-separated segments, so "go-texinfo" does not end in "info"'s
+// segment and a bare "info" does not collide with it.
+func dashedBare(dashed, bare string) bool {
+	if bare == "" || strings.Contains(dashed, "/") || strings.Contains(bare, "/") {
+		return false
+	}
+	return len(dashed) > len(bare)+1 && strings.HasSuffix(dashed, "-"+bare)
+}
+
 // SameRepository reports whether two NORMALISED keys name one repository under
 // the spellings this machine produces: the qualified `owner/repo`, the bare
 // `repo`, and the clone directory `owner-repo`. It is symmetric, and it is
@@ -334,8 +357,15 @@ func (s Store) overlapping(target, key, owner string, now time.Time) *Lease {
 // would be refused as Held cannot jump the line either.
 func overlaps(a, b string) bool {
 	return covers(a, b) || covers(b, a) || bareNames(a, b) || bareNames(b, a) ||
-		dashNames(a, b) || dashNames(b, a)
+		dashNames(a, b) || dashNames(b, a) || dashedBare(a, b) || dashedBare(b, a)
 }
+
+// ⛔ Not caught here, as on main: an organisation lease ("go-gitsafe") against a
+// claim on its clone directory ("go-gitsafe-gitsafe"). A string test cannot tell
+// that from a worktree "o-r-topic" or from an organisation "go" against "go-tex",
+// and one repository must not get two answers (a lease on "o/r" does not block
+// its worktree on purpose). It is caught at PUBLISH time instead: the gate asks
+// with the qualified key, which covers matches.
 
 // path maps a resource to a file name. The resource is normalised first, so two
 // spellings of one repository are one file. Slashes and anything else awkward
