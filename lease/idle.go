@@ -166,6 +166,10 @@ func tryHold(f *os.File, fp, lp, tok string) error {
 	return errBusy
 }
 
+// pidAliveFn is the platform's process probe; a variable so a test can say
+// "dead" for any pid and see which tokens still read as held.
+var pidAliveFn = pidAlive
+
 // holderDead reads "flock:pid=<n> host=<name> <random>" and is true only when the
 // host is this one and the process is gone. Anything unreadable, another host or
 // a live (or reused) pid is held: a wrong answer can only make a taker wait.
@@ -180,7 +184,7 @@ func holderDead(tok string) bool {
 		return false
 	}
 	host, _ := os.Hostname()
-	return f[1][len("host="):] == hostLabel(host) && !pidAlive(pid)
+	return f[1][len("host="):] == hostLabel(host) && !pidAliveFn(pid)
 }
 
 // hostLabel keeps the token's three fields apart when the name is empty.

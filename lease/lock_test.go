@@ -310,8 +310,61 @@ func TestHolderDeadReadsTheToken(t *testing.T) {
 			t.Errorf("holderDead(%q) = %v, want %v", tok, got, want)
 		}
 	}
+	// with every process reported dead, only a well-formed local token is dead
+	saved := pidAliveFn
+	pidAliveFn = func(int) bool { return false }
+	t.Cleanup(func() { pidAliveFn = saved })
+	for tok, want := range map[string]bool{
+		"flock:pid=7 host=" + host + " r":  true,
+		"flock:pid=x host=" + host + " r":  false,
+		"flock:pid=0 host=" + host + " r":  false,
+		"flock:pid=-3 host=" + host + " r": false,
+		"flock:pid=7 host=elsewhere r":     false,
+		"flock:pid=7 r":                    false,
+		"flock:7 host=" + host + " r":      false,
+		"flock:pid=7 " + host + " r":       false,
+		"flock:":                           false,
+		"":                                 false,
+	} {
+		if got := holderDead(tok); got != want {
+			t.Errorf("(all dead) holderDead(%q) = %v, want %v", tok, got, want)
+		}
+	}
 	if hostLabel("") != "unknown" || hostLabel("h") != "h" {
 		t.Fatal("hostLabel")
+	}
+}
+
+// While we hold the lock, the OS lock really is held (not only the lock file),
+// and a busy flock is busy even before its holder has made the lock file.
+func TestHeldLockHoldsTheFlockAndBusyIsBusy(t *testing.T) {
+	shortLocks(t)
+	s := Store{Dir: t.TempDir()}
+	p := s.path("o/r")
+	unlock, err := s.lock(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flockExcludes {
+		g, err := os.OpenFile(p+".lock.flock", os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := flockTry(g); ok {
+			t.Fatal("the flock was not held after lock returned")
+		}
+		g.Close()
+	}
+	unlock()
+
+	saved := flockTry
+	t.Cleanup(func() { flockTry = saved })
+	flockTry = func(*os.File) (bool, error) { return false, nil }
+	if _, err := s.lock(p); err == nil || !strings.Contains(err.Error(), "lock held") {
+		t.Fatalf("a busy flock must wait even with no lock file: %v", err)
+	}
+	if _, err := os.Stat(p + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a lock file was made without the flock: %v", err)
 	}
 }
 
