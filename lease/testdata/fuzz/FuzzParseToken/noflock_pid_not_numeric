@@ -1,0 +1,2 @@
+go test fuzz v1
+string("noflock:pid=x7 host=h r")

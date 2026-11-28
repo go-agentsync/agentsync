@@ -465,6 +465,57 @@ trace names the test, and the failure is unmissable. `go build` keeps the
 default — `testing.Testing()` is false there, and the binary grows 16,848 bytes
 (+0.34%), measured.
 
+## The file lock (v0.16.0)
+
+Every read-modify-write on a lease, queue or message file runs under a short
+lock. From v0.16.0 it is an OS advisory lock (`flock`; `LockFileEx` on Windows)
+on a sidecar `<file>.lock.flock` that is never removed, so the OS releases it
+when a session dies, even by `kill -9`, and sessions of v0.16.0 or later never
+remove each other's locks. The older `<file>.lock` is still created while the
+lock is held, so sessions running v0.15.x or earlier see it as held.
+
+**Until every session runs v0.16.0 or later, the old race remains**: two
+v0.15.x sessions can still both remove a stale `.lock` and enter together, and one
+can remove a v0.16.0 holder's `.lock` once it is older than two seconds. A
+v0.16.0 session also removes a live but slow v0.15.x holder's `.lock` once it is
+older than two seconds, so old and new can overlap. Upgrade all sessions of a
+shared directory together.
+
+- **A holder that is stopped but alive** (SIGSTOP, a debugger, a hung disk) keeps
+  its lock until it dies: breaking a live holder was the defect. The `.lock`
+  holds `flock:pid=<n> host=<name> <token>`, and a wait that times out says
+  `lock held by pid=<n> host=<name>`, so you can act on it.
+- **File systems without flock** (some SMB and FUSE mounts: ENOTSUP, ENOLCK) fall
+  back, per call, to the `.lock` file alone, with its old race. Platforms
+  without a wired-in lock (neither unix nor Windows) always do. Such a holder
+  writes `noflock:pid=<n> host=<name> <token>`, and its lock file is judged as
+  any O_EXCL lock was: removed when its pid is dead on this host, or when older
+  than two seconds like a v0.15.x lock, never on the one-minute rule below (that
+  holder holds no OS lock, so nothing excludes it): no worse than v0.15.x for
+  that case, and no better.
+- **A waiter that fell back** (a transient ENOLCK or ENOTSUP on its own call)
+  still breaks a live `flock:` holder's `.lock` once it is older than
+  `lockStale` (two seconds), as v0.15.x did: a second way to break a live holder,
+  besides a deleted sidecar followed by a stall of over a minute.
+- **Containers or PID namespaces** that share both a hostname and the store
+  directory can read a live holder's pid as dead. That is unsupported, like a
+  network file system.
+- **The store must be on a LOCAL file system.** On NFS or CIFS without a real
+  cross-host `flock`, or with clock skew between hosts, exclusion is not
+  guaranteed. A lock file stamped in the future (a clock set back) still delays
+  its cleanup until the clock catches up, as before.
+- **`<file>.lock.flock` sidecars accumulate** (one per resource ever locked) and
+  should not be deleted while any session runs: a session that has one open and
+  one that creates a new one would then hold "the same" lock on two files. Even
+  then the second one waits while the first lives: it removes a `.lock` of
+  v0.16.0 or later only when its host is this host and its pid is not alive, or
+  when a `flock:` file is older than one minute (`lockAbandon`). The critical sections
+  take milliseconds, so a live holder is broken only if someone deleted its
+  sidecar AND it then stalled for over a minute; the age rule exists because
+  proof of death is sometimes impossible (a reused pid, a host renamed by DHCP,
+  a zombie), and a lock waiting for proof would wedge the resource for ever.
+  To clean up, stop every session that uses the directory, then delete them.
+
 ## Layout
 
     lease/            the expiring advisory lock, with its tests

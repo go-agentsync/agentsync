@@ -1,23 +1,26 @@
 package lease
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
 // lockStale is how old a per-lease lock file may get before it is taken to be
 // the debris of a process that died inside the critical section, which is a few
-// file operations long. lockTries is how many 1 ms polls a caller makes for a
-// live lock before giving up. Variables so a test does not wait twenty seconds
-// to see the timeout; a bounded loop, not a clock, so the bound cannot be
-// mutated into waiting for ever.
+// file operations long (it matters only for a holder running a release older than
+// v0.16.0; see lock). lockWait is how long a caller polls for a live lock before
+// giving up. Variables so a test does not wait three seconds to see the timeout.
 var (
 	lockStale = 2 * time.Second
-	lockTries = 3000
+	lockWait  = 3 * time.Second
 )
 
 // rm removes a file; Store.remove replaces it in a test, because the failure it
@@ -36,23 +39,233 @@ func (s Store) rm(p string) error {
 //
 // The unlock it returns is never nil, so a caller that forgets to look at the
 // error still cannot crash on it -- and the tests, which look, can tell.
+//
+// Exclusion (#54). Between releases >= v0.16.0 it comes from an OS advisory lock
+// (flock; LockFileEx on Windows) on a sidecar file, lp+".flock", that is never
+// removed. The OS drops it when the holder dies, so these releases need no
+// staleness judgement among themselves, and nothing is ever removed by name on
+// somebody else's behalf. For releases before v0.16.0, which know only the
+// O_EXCL file, the holder ALSO creates that file (lp), holding a token; and while
+// it holds the flock it may remove an lp it finds, because
+//   - an lp that carries our prefix is the leftover of a holder that died (a live
+//     one would still hold the flock), and
+//   - any other lp is an old release's, taken once older than lockStale.
+//
+// Old releases still race EACH OTHER, and can remove a new holder's lp after
+// lockStale, exactly as before; the exclusion is complete once every session runs
+// >= v0.16.0. unlock removes lp only while it still holds our token, so a lock an
+// old release took over is not removed by us.
+//
+// A real error (no space, too many files, permission) is returned as itself; only
+// contention for longer than lockWait is reported as "lock held".
 func (s Store) lock(p string) (unlock func(), err error) {
 	lp := p + ".lock"
-	for try := 0; try < lockTries; try++ {
-		err := createExclusive(lp, []byte("lock"))
-		if err == nil {
-			return func() { os.Remove(lp) }, nil
+	fp := lp + ".flock"
+	host, _ := os.Hostname()
+	tok := fmt.Sprintf("%spid=%d host=%s %s", lockPrefix, os.Getpid(), hostLabel(host), newToken())
+	deadline := time.Now().Add(lockWait)
+	var f *os.File
+	// Bounded by the clock AND by a count of polls, so that neither can be
+	// mutated into waiting for ever; the count is generous because a poll
+	// takes at least a millisecond.
+	for poll := 0; poll < 20*int(lockWait/time.Millisecond)+20; poll++ {
+		if f == nil {
+			var oerr error
+			if f, oerr = os.OpenFile(fp, os.O_CREATE|os.O_RDWR, 0o644); oerr != nil {
+				return func() {}, oerr
+			}
 		}
-		if !errors.Is(err, os.ErrExist) {
+		err := tryHold(f, fp, lp, tok)
+		if errors.Is(err, errReopen) {
+			f.Close() // the sidecar was replaced under us: lock the one that is there
+			f = nil
+			continue
+		}
+		if err == nil {
+			return func() {
+				unlockIfMine(lp, tok)
+				flockRelease(f)
+				f.Close()
+			}, nil
+		}
+		if !errors.Is(err, errBusy) {
+			f.Close()
 			return func() {}, err
 		}
-		if info, serr := os.Stat(lp); serr == nil && time.Since(info.ModTime()) > lockStale {
-			os.Remove(lp)
-			continue
+		if time.Now().After(deadline) {
+			break
 		}
 		time.Sleep(time.Millisecond)
 	}
-	return func() {}, fmt.Errorf("lease: %s: lock held for over %d polls", filepath.Base(p), lockTries)
+	f.Close()
+	// Name the holder, so a person can act: a holder that is stopped but alive
+	// (SIGSTOP, a debugger, a hung disk) keeps its lock until it dies, by design.
+	who := ""
+	b, _ := os.ReadFile(lp)
+	if pid, h, ok := parseToken(string(b)); ok {
+		who = fmt.Sprintf(" by pid=%d host=%s", pid, h)
+	}
+	return func() {}, fmt.Errorf("lease: %s: lock held%s for over %s", filepath.Base(p), who, lockWait)
+}
+
+// lockPrefix marks an lp made by a release that also takes the flock; the rest
+// of the token is "pid=<n> host=<name> <random>".
+const lockPrefix = "flock:"
+
+// noflockPrefix marks the same token written by a holder that fell back to the
+// O_EXCL file alone (no flock on this file system, or no lock wired in here).
+const noflockPrefix = "noflock:"
+
+var (
+	errBusy = errors.New("lease: lock busy")
+	// errReopen: the flock was taken on a sidecar that is no longer the file at
+	// that name (unlinked and recreated while we waited), so it excludes nobody.
+	errReopen = errors.New("lease: lock file replaced")
+	// errNoFlock: this file system cannot flock (SMB, some FUSE): the call falls
+	// back to the O_EXCL file alone.
+	errNoFlock = errors.New("lease: no advisory locks here")
+)
+
+// flockTry is the platform's non-blocking exclusive lock; a variable so a test
+// can make it fail, which a real filesystem cannot be made to do portably.
+var flockTry = flockTryOS
+
+// tryHold takes the flock and then lp. It returns nil holding both, errBusy
+// holding neither, or the real error holding neither.
+func tryHold(f *os.File, fp, lp, tok string) error {
+	ok, err := flockTry(f)
+	excludes := flockExcludes
+	if errors.Is(err, errNoFlock) {
+		ok, err, excludes = true, nil, false // O_EXCL alone, and a leftover of ours proves nothing
+	}
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errBusy
+	}
+	if excludes && !sameFile(f, fp) {
+		flockRelease(f)
+		return errReopen
+	}
+	// Without an OS lock the file is all there is, and it says so: a `noflock:`
+	// holder is not excluded by anybody's flock, so nobody may break it on age
+	// alone as a flock holder's (see lockAbandon).
+	body := tok
+	if !excludes {
+		body = noflockOf(tok)
+	}
+	err = createExclusive(lp, []byte(body))
+	if err == nil {
+		return nil
+	}
+	defer flockRelease(f)
+	if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	// lp exists and we hold the flock: only an old release can be inside.
+	// A lock of ours is removed when its holder is provably gone (this host, no
+	// such process), or, holding the flock of the CURRENT sidecar, when it is
+	// older than lockAbandon. A young one with a live pid stays: the flock alone
+	// cannot say the holder is dead, because a sidecar that was unlinked and
+	// recreated lets us take it while the holder lives.
+	b, _ := os.ReadFile(lp)
+	//
+	// A `noflock:` lock file (its holder fell back, so it holds no OS lock) is
+	// judged as the fallback judges any O_EXCL lock: its pid dead on this host, or
+	// older than lockStale like an old-format lock. That is no worse than v0.15.x
+	// for such a holder, and no better.
+	if holderDead(string(b)) ||
+		(strings.HasPrefix(string(b), lockPrefix) && excludes && olderThan(lp, lockAbandon)) ||
+		isStale(lp) && !(strings.HasPrefix(string(b), lockPrefix) && excludes) {
+		os.Remove(lp)
+	}
+	return errBusy
+}
+
+// noflockOf is the token of a holder that fell back, from its flock token.
+func noflockOf(tok string) string { return noflockPrefix + strings.TrimPrefix(tok, lockPrefix) }
+
+// pidAliveFn is the platform's process probe; a variable so a test can say
+// "dead" for any pid and see which tokens still read as held.
+var pidAliveFn = pidAlive
+
+// parseToken reads "flock:pid=<n> host=<name> <random>". It never panics and says
+// ok=false for anything else: too few or too many fields, a missing key, a pid
+// that is not a positive number.
+func parseToken(tok string) (pid int, host string, ok bool) {
+	f := strings.Fields(tok)
+	if len(f) != 3 || !strings.HasPrefix(f[1], "host=") {
+		return 0, "", false
+	}
+	num, found := strings.CutPrefix(f[0], lockPrefix+"pid=")
+	if !found {
+		num, found = strings.CutPrefix(f[0], noflockPrefix+"pid=")
+	}
+	pid, err := strconv.Atoi(num)
+	if !found {
+		return 0, "", false
+	}
+	if err != nil || pid <= 0 {
+		return 0, "", false
+	}
+	return pid, f[1][len("host="):], true
+}
+
+// lockAbandon is the age at which a lock file of ours is taken to be abandoned
+// whatever its token says. The critical sections take milliseconds, so this
+// breaks a live holder only if someone deleted its sidecar AND it then stalled
+// for over a minute; it exists because proof of death is sometimes impossible (a
+// reused pid, a host renamed by DHCP, a zombie, EPERM) and a lock that waited
+// for proof would wedge the resource for ever.
+const lockAbandon = time.Minute
+
+// holderDead is true when the token names this host and a process that is gone.
+// Unreadable, another host or a live (or reused) pid is not dead: a wrong answer
+// here only makes a taker wait, and lockAbandon ends that wait.
+func holderDead(tok string) bool {
+	pid, h, ok := parseToken(tok)
+	host, _ := os.Hostname()
+	return ok && h == hostLabel(host) && !pidAliveFn(pid)
+}
+
+// hostLabel keeps the token's three fields apart when the name is empty.
+func hostLabel(h string) string {
+	if h == "" {
+		return "unknown"
+	}
+	return h
+}
+
+// sameFile is true when the open file f is the one now at path p. A flock taken
+// on an inode that has since been unlinked excludes nobody.
+func sameFile(f *os.File, p string) bool {
+	a, aerr := f.Stat()
+	b, berr := os.Stat(p)
+	return aerr == nil && berr == nil && os.SameFile(a, b)
+}
+
+// isStale is true when the file at p exists and is older than lockStale.
+func isStale(p string) bool { return olderThan(p, lockStale) }
+
+// olderThan is true when the file at p exists and was last written over d ago.
+func olderThan(p string, d time.Duration) bool {
+	info, err := os.Stat(p)
+	return err == nil && time.Since(info.ModTime()) > d
+}
+
+// newToken is a random identity for one lock acquisition.
+func newToken() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:]) // never fails since Go 1.24
+	return hex.EncodeToString(b[:])
+}
+
+// unlockIfMine removes the lock file only while it still holds tok.
+func unlockIfMine(lp, tok string) {
+	if got, err := os.ReadFile(lp); err == nil && (string(got) == tok || string(got) == noflockOf(tok)) {
+		os.Remove(lp)
+	}
 }
 
 // takeOver is the part of Acquire that runs when the lease file exists: extend

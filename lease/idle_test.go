@@ -196,9 +196,9 @@ func TestConcurrentTakeAndTouch(t *testing.T) {
 
 func shortLocks(t *testing.T) {
 	t.Helper()
-	ts, tt := lockStale, lockTries
-	lockStale, lockTries = time.Hour, 30
-	t.Cleanup(func() { lockStale, lockTries = ts, tt })
+	ts, tt := lockStale, lockWait
+	lockStale, lockWait = time.Hour, 30*time.Millisecond
+	t.Cleanup(func() { lockStale, lockWait = ts, tt })
 }
 
 func TestLockExcludesTimesOutAndReclaimsDebris(t *testing.T) {
@@ -244,7 +244,7 @@ func TestLockExcludesTimesOutAndReclaimsDebris(t *testing.T) {
 	}
 	// A directory that is not there is an error, not a wait.
 	bad := Store{Dir: filepath.Join(t.TempDir(), "missing")}
-	if _, err := bad.lock(bad.path("o/r")); err == nil || strings.Contains(err.Error(), "lock held") {
+	if _, err := bad.lock(bad.path("o/r")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("want the open error at once, got %v", err)
 	}
 }
