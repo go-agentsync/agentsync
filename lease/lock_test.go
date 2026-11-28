@@ -375,6 +375,70 @@ func TestAbandonedLockIsRemovedAndAYoungLiveOneIsNot(t *testing.T) {
 	}
 }
 
+// A holder that fell back holds no OS lock, so its lock file says `noflock:`, and
+// nobody breaks it on the one-minute rule: it is judged like any O_EXCL lock, by
+// a dead pid on this host or by lockStale, no worse than v0.15.x and no better.
+func TestNoflockHolderIsJudgedLikeAnOExclLock(t *testing.T) {
+	shortLocks(t)
+	host, _ := os.Hostname()
+	host = hostLabel(host)
+	saved := flockTry
+	t.Cleanup(func() { flockTry = saved })
+
+	// a fallback holder writes the marker and its unlock removes the file
+	s := Store{Dir: t.TempDir()}
+	p := s.path("o/r")
+	flockTry = func(*os.File) (bool, error) { return false, errNoFlock }
+	unlock, err := s.lock(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p + ".lock"); !strings.HasPrefix(string(b), "noflock:pid="+strconv.Itoa(os.Getpid())) {
+		t.Fatalf("a fallback holder's token: %q", b)
+	}
+	unlock()
+	if _, err := os.Stat(p + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unlock left a noflock lock file: %v", err)
+	}
+	flockTry = saved
+
+	live := "noflock:pid=" + strconv.Itoa(os.Getpid()) + " host=" + host + " r"
+	deadPid := exitedPid(t)
+	dead := "noflock:pid=" + strconv.Itoa(deadPid) + " host=" + host + " r"
+	stale := lockStale
+	t.Cleanup(func() { lockStale = stale })
+	lockStale = time.Hour // so a minute-old file is removed only by the one-minute rule
+	day := time.Now().Add(-24 * time.Hour)
+	for name, c := range map[string]struct {
+		body string
+		age  time.Time
+		gone bool
+	}{
+		"fresh, live pid":                 {live, time.Now(), false},
+		"fresh, another host":             {"noflock:pid=1 host=elsewhere r", time.Now(), false},
+		"a minute old, live pid":          {live, time.Now().Add(-lockAbandon - time.Second), false},
+		"a day old, live pid (lockStale)": {live, day, true},
+		"a day old, another host":         {"noflock:pid=1 host=elsewhere r", day, true},
+		"fresh, dead pid on this host":    {dead, time.Now(), !pidAlive(deadPid)},
+	} {
+		s := Store{Dir: t.TempDir()}
+		p := s.path("o/r")
+		if err := os.WriteFile(p+".lock", []byte(c.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p+".lock", c.age, c.age); err != nil {
+			t.Fatal(err)
+		}
+		unlock, err := s.lock(p)
+		if c.gone != (err == nil) {
+			t.Errorf("%s: lock error %v, want removed=%v", name, err, c.gone)
+		}
+		if err == nil {
+			unlock()
+		}
+	}
+}
+
 // While we hold the lock, the OS lock really is held (not only the lock file),
 // and a busy flock is busy even before its holder has made the lock file.
 func TestHeldLockHoldsTheFlockAndBusyIsBusy(t *testing.T) {

@@ -170,7 +170,8 @@ func FuzzParseToken(f *testing.F) {
 		"flock:pid=7 host=h r", "flock:", "", "flock:pid=7", "flock:pid=7 host=h",
 		"flock:pid=7 host=h r extra", "flock:pid=x host=h r", "flock:pid=0 host=h r",
 		"flock:pid=-1 host=h r", "flock:pid=99999999999999999999 host=h r",
-		"flock:pid=7 host= r", "lock", "flock:pid=7\thost=h\nr",
+		"flock:pid=7 host= r", "lock", "noflock:pid=7 host=h r", "noflock:", "noflock:pid=x host=h r",
+		"noflock:pid=7 host=h", "xnoflock:pid=7 host=h r", "pid=7 host=h r", "flock:pid=7\thost=h\nr",
 	} {
 		f.Add(s)
 	}
@@ -185,9 +186,11 @@ func FuzzParseToken(f *testing.F) {
 		if pid <= 0 || strings.ContainsAny(host, " \t\r\n\v\f") {
 			t.Fatalf("parseToken(%q) = %d, %q", tok, pid, host)
 		}
-		again := "flock:pid=" + strconv.Itoa(pid) + " host=" + host + " r"
-		if p2, h2, ok2 := parseToken(again); !ok2 || p2 != pid || h2 != host {
-			t.Fatalf("%q -> %d %q, but %q -> %d %q %v", tok, pid, host, again, p2, h2, ok2)
+		for _, prefix := range []string{"flock:", "noflock:"} {
+			again := prefix + "pid=" + strconv.Itoa(pid) + " host=" + host + " r"
+			if p2, h2, ok2 := parseToken(again); !ok2 || p2 != pid || h2 != host {
+				t.Fatalf("%q -> %d %q, but %q -> %d %q %v", tok, pid, host, again, p2, h2, ok2)
+			}
 		}
 	})
 }

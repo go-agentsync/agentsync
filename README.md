@@ -487,13 +487,22 @@ shared directory together.
   `lock held by pid=<n> host=<name>`, so you can act on it.
 - **File systems without flock** (some SMB and FUSE mounts: ENOTSUP, ENOLCK) fall
   back, per call, to the `.lock` file alone, with its old race. Platforms
-  without a wired-in lock (neither unix nor Windows) always do.
+  without a wired-in lock (neither unix nor Windows) always do. Such a holder
+  writes `noflock:pid=<n> host=<name> <token>`, and its lock file is judged as
+  any O_EXCL lock was: removed when its pid is dead on this host, or when older
+  than two seconds like a v0.15.x lock, never on the one-minute rule below (that
+  holder holds no OS lock, so nothing excludes it): no worse than v0.15.x for
+  that case, and no better.
+- **The store must be on a LOCAL file system.** On NFS or CIFS without a real
+  cross-host `flock`, or with clock skew between hosts, exclusion is not
+  guaranteed. A lock file stamped in the future (a clock set back) still delays
+  its cleanup until the clock catches up, as before.
 - **`<file>.lock.flock` sidecars accumulate** (one per resource ever locked) and
   should not be deleted while any session runs: a session that has one open and
   one that creates a new one would then hold "the same" lock on two files. Even
   then the second one waits while the first lives: it removes a `.lock` of
   v0.16.0 or later only when its host is this host and its pid is not alive, or
-  when the file is older than one minute (`lockAbandon`). The critical sections
+  when a `flock:` file is older than one minute (`lockAbandon`). The critical sections
   take milliseconds, so a live holder is broken only if someone deleted its
   sidecar AND it then stalled for over a minute; the age rule exists because
   proof of death is sometimes impossible (a reused pid, a host renamed by DHCP,

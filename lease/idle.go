@@ -101,10 +101,9 @@ func (s Store) lock(p string) (unlock func(), err error) {
 	// Name the holder, so a person can act: a holder that is stopped but alive
 	// (SIGSTOP, a debugger, a hung disk) keeps its lock until it dies, by design.
 	who := ""
-	if b, _ := os.ReadFile(lp); strings.HasPrefix(string(b), lockPrefix) {
-		if pid, h, ok := parseToken(string(b)); ok {
-			who = fmt.Sprintf(" by pid=%d host=%s", pid, h)
-		}
+	b, _ := os.ReadFile(lp)
+	if pid, h, ok := parseToken(string(b)); ok {
+		who = fmt.Sprintf(" by pid=%d host=%s", pid, h)
 	}
 	return func() {}, fmt.Errorf("lease: %s: lock held%s for over %s", filepath.Base(p), who, lockWait)
 }
@@ -112,6 +111,10 @@ func (s Store) lock(p string) (unlock func(), err error) {
 // lockPrefix marks an lp made by a release that also takes the flock; the rest
 // of the token is "pid=<n> host=<name> <random>".
 const lockPrefix = "flock:"
+
+// noflockPrefix marks the same token written by a holder that fell back to the
+// O_EXCL file alone (no flock on this file system, or no lock wired in here).
+const noflockPrefix = "noflock:"
 
 var (
 	errBusy = errors.New("lease: lock busy")
@@ -145,7 +148,14 @@ func tryHold(f *os.File, fp, lp, tok string) error {
 		flockRelease(f)
 		return errReopen
 	}
-	err = createExclusive(lp, []byte(tok))
+	// Without an OS lock the file is all there is, and it says so: a `noflock:`
+	// holder is not excluded by anybody's flock, so nobody may break it on age
+	// alone as a flock holder's (see lockAbandon).
+	body := tok
+	if !excludes {
+		body = noflockOf(tok)
+	}
+	err = createExclusive(lp, []byte(body))
 	if err == nil {
 		return nil
 	}
@@ -160,15 +170,21 @@ func tryHold(f *os.File, fp, lp, tok string) error {
 	// cannot say the holder is dead, because a sidecar that was unlinked and
 	// recreated lets us take it while the holder lives.
 	b, _ := os.ReadFile(lp)
-	if strings.HasPrefix(string(b), lockPrefix) {
-		if holderDead(string(b)) || (excludes && olderThan(lp, lockAbandon)) || (!excludes && isStale(lp)) {
-			os.Remove(lp)
-		}
-	} else if isStale(lp) {
+	//
+	// A `noflock:` lock file (its holder fell back, so it holds no OS lock) is
+	// judged as the fallback judges any O_EXCL lock: its pid dead on this host, or
+	// older than lockStale like an old-format lock. That is no worse than v0.15.x
+	// for such a holder, and no better.
+	if holderDead(string(b)) ||
+		(strings.HasPrefix(string(b), lockPrefix) && excludes && olderThan(lp, lockAbandon)) ||
+		isStale(lp) && !(strings.HasPrefix(string(b), lockPrefix) && excludes) {
 		os.Remove(lp)
 	}
 	return errBusy
 }
+
+// noflockOf is the token of a holder that fell back, from its flock token.
+func noflockOf(tok string) string { return noflockPrefix + strings.TrimPrefix(tok, lockPrefix) }
 
 // pidAliveFn is the platform's process probe; a variable so a test can say
 // "dead" for any pid and see which tokens still read as held.
@@ -179,11 +195,17 @@ var pidAliveFn = pidAlive
 // that is not a positive number.
 func parseToken(tok string) (pid int, host string, ok bool) {
 	f := strings.Fields(tok)
-	const pidKey = lockPrefix + "pid="
-	if len(f) != 3 || !strings.HasPrefix(f[0], pidKey) || !strings.HasPrefix(f[1], "host=") {
+	if len(f) != 3 || !strings.HasPrefix(f[1], "host=") {
 		return 0, "", false
 	}
-	pid, err := strconv.Atoi(f[0][len(pidKey):])
+	num, found := strings.CutPrefix(f[0], lockPrefix+"pid=")
+	if !found {
+		num, found = strings.CutPrefix(f[0], noflockPrefix+"pid=")
+	}
+	pid, err := strconv.Atoi(num)
+	if !found {
+		return 0, "", false
+	}
 	if err != nil || pid <= 0 {
 		return 0, "", false
 	}
@@ -241,7 +263,7 @@ func newToken() string {
 
 // unlockIfMine removes the lock file only while it still holds tok.
 func unlockIfMine(lp, tok string) {
-	if got, err := os.ReadFile(lp); err == nil && string(got) == tok {
+	if got, err := os.ReadFile(lp); err == nil && (string(got) == tok || string(got) == noflockOf(tok)) {
 		os.Remove(lp)
 	}
 }
