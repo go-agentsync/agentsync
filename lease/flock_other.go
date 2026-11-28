@@ -11,4 +11,7 @@ const flockExcludes = false
 
 func flockTryOS(*os.File) (bool, error) { return true, nil }
 
+// pidAlive: unknown here, so a holder is taken to be alive.
+func pidAlive(int) bool { return true }
+
 func flockRelease(*os.File) {}

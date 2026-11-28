@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -61,7 +62,7 @@ func (s Store) lock(p string) (unlock func(), err error) {
 	lp := p + ".lock"
 	fp := lp + ".flock"
 	host, _ := os.Hostname()
-	tok := fmt.Sprintf("%spid=%d host=%s %s", lockPrefix, os.Getpid(), host, newToken())
+	tok := fmt.Sprintf("%spid=%d host=%s %s", lockPrefix, os.Getpid(), hostLabel(host), newToken())
 	deadline := time.Now().Add(lockWait)
 	var f *os.File
 	// Bounded by the clock AND by a count of polls, so that neither can be
@@ -151,10 +152,43 @@ func tryHold(f *os.File, fp, lp, tok string) error {
 		return err
 	}
 	// lp exists and we hold the flock: only an old release can be inside.
-	if b, _ := os.ReadFile(lp); (excludes && strings.HasPrefix(string(b), lockPrefix)) || isStale(lp) {
+	// A lock of ours is removed only when its holder is provably gone (this
+	// host, no such process): the flock cannot say so, because a sidecar that
+	// was unlinked and recreated lets us take it while the holder lives.
+	b, _ := os.ReadFile(lp)
+	if strings.HasPrefix(string(b), lockPrefix) {
+		if holderDead(string(b)) || (!excludes && isStale(lp)) {
+			os.Remove(lp)
+		}
+	} else if isStale(lp) {
 		os.Remove(lp)
 	}
 	return errBusy
+}
+
+// holderDead reads "flock:pid=<n> host=<name> <random>" and is true only when the
+// host is this one and the process is gone. Anything unreadable, another host or
+// a live (or reused) pid is held: a wrong answer can only make a taker wait.
+func holderDead(tok string) bool {
+	f := strings.Fields(tok)
+	const pidKey = lockPrefix + "pid="
+	if len(f) != 3 || !strings.HasPrefix(f[0], pidKey) || !strings.HasPrefix(f[1], "host=") {
+		return false
+	}
+	pid, err := strconv.Atoi(f[0][len(pidKey):])
+	if err != nil || pid <= 0 {
+		return false
+	}
+	host, _ := os.Hostname()
+	return f[1][len("host="):] == hostLabel(host) && !pidAlive(pid)
+}
+
+// hostLabel keeps the token's three fields apart when the name is empty.
+func hostLabel(h string) string {
+	if h == "" {
+		return "unknown"
+	}
+	return h
 }
 
 // sameFile is true when the open file f is the one now at path p. A flock taken

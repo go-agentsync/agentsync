@@ -489,9 +489,13 @@ shared directory together.
   back, per call, to the `.lock` file alone, with its old race. Platforms
   without a wired-in lock (neither unix nor Windows) always do.
 - **`<file>.lock.flock` sidecars accumulate** (one per resource ever locked) and
-  must never be deleted while any session runs: a session that has one open and
-  one that creates a new one would then hold "the same" lock on two files. To
-  clean up, stop every session that uses the directory, then delete them.
+  should not be deleted while any session runs: a session that has one open and
+  one that creates a new one would then hold "the same" lock on two files. Even
+  then the second one waits while the first lives: it removes a `.lock` of
+  v0.16.0 or later only when its host is this host and its pid is not alive, so
+  a reused pid can only make it wait, never break in. (Platforms without a
+  process probe, and a store shared between machines, simply wait.) To clean up,
+  stop every session that uses the directory, then delete them.
 
 ## Layout
 

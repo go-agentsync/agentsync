@@ -280,6 +280,79 @@ func TestLockOnAReplacedSidecarIsLetGo(t *testing.T) {
 	unlock()
 }
 
+// exitedPid is the pid of a child that has run and been reaped.
+func exitedPid(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return cmd.Process.Pid
+}
+
+func TestHolderDeadReadsTheToken(t *testing.T) {
+	host, _ := os.Hostname()
+	host = hostLabel(host)
+	live := strconv.Itoa(os.Getpid())
+	gonePid := exitedPid(t)
+	gone := strconv.Itoa(gonePid)
+	for tok, want := range map[string]bool{
+		"flock:pid=" + gone + " host=" + host + " r": !pidAlive(gonePid),
+		"flock:pid=" + live + " host=" + host + " r": false, // alive
+		"flock:pid=" + gone + " host=elsewhere r":    false, // another machine
+		"flock:pid=x host=" + host + " r":            false,
+		"flock:pid=0 host=" + host + " r":            false,
+		"flock:pid=" + gone + " r":                   false, // too few fields
+		"flock:" + gone + " host=" + host + " r":     false, // no pid=
+		"flock:pid=" + gone + " " + host + " r":      false, // no host=
+	} {
+		if got := holderDead(tok); got != want {
+			t.Errorf("holderDead(%q) = %v, want %v", tok, got, want)
+		}
+	}
+	if hostLabel("") != "unknown" || hostLabel("h") != "h" {
+		t.Fatal("hostLabel")
+	}
+}
+
+// A holder whose sidecar was unlinked under it still excludes while it lives,
+// because its lock file names a live process; after it dies, the next taker gets in.
+func TestUnlinkedSidecarDoesNotLetALiveHolderBeBroken(t *testing.T) {
+	dir := t.TempDir()
+	s := Store{Dir: dir}
+	p := s.path("o/r")
+	cmd := helper(t, dir, "hold", 0)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("holder: %q %v", line, err)
+	}
+	if err := os.Remove(p + ".lock.flock"); err != nil {
+		t.Fatal(err)
+	}
+	saved := lockWait
+	lockWait = 100 * time.Millisecond
+	t.Cleanup(func() { lockWait = saved })
+	if _, err := s.lock(p); err == nil || !strings.Contains(err.Error(), "lock held") {
+		t.Fatalf("a live holder must exclude though its sidecar was unlinked: %v", err)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	lockWait = 5 * time.Second
+	unlock, err := s.lock(p)
+	if err != nil {
+		t.Fatalf("a dead holder must not keep the lock: %v", err)
+	}
+	unlock()
+}
+
 // Where flock is not supported the call falls back to the O_EXCL file alone: it
 // still excludes, and a leftover of ours is no longer taken to be dead.
 func TestLockFallsBackWhereFlockIsUnsupported(t *testing.T) {

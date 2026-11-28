@@ -4,9 +4,19 @@ package lease
 
 import (
 	"errors"
+	"os"
 	"syscall"
 	"testing"
 )
+
+func TestPidAliveOnUnix(t *testing.T) {
+	if !pidAlive(os.Getpid()) {
+		t.Fatal("this process is alive")
+	}
+	if pidAlive(exitedPid(t)) {
+		t.Fatal("an exited, reaped process is not alive")
+	}
+}
 
 func TestFlockResultReadsItsErrors(t *testing.T) {
 	if ok, err := flockResult(nil); !ok || err != nil {

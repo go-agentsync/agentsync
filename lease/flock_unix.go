@@ -31,4 +31,10 @@ func flockResult(err error) (bool, error) {
 	return err == nil, err
 }
 
+// pidAlive is false only when no such process exists; a process we may not
+// signal (EPERM) is alive.
+func pidAlive(pid int) bool {
+	return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+}
+
 func flockRelease(f *os.File) { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }
