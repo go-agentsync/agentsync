@@ -465,6 +465,25 @@ trace names the test, and the failure is unmissable. `go build` keeps the
 default — `testing.Testing()` is false there, and the binary grows 16,848 bytes
 (+0.34%), measured.
 
+## Handing blocked work to the holder (v0.17.0)
+
+When a session is blocked on a lease, the better move is often to give the work
+to the session that holds it. Two places now say so, with the holder's exact
+`SendMessage` name taken from agentscope's `names` package (imported as a
+library, not shelled out to):
+
+- `claim` refused, or `claim --wait` still in line after 5 minutes
+  (`AGENTSYNC_HINT_AFTER`, printed once), ends with
+  `hand the work to <name>: SendMessage with worktree path + full SHA + steps`.
+  A name that cannot be established prints as `(unresolved)`; it is never
+  guessed from the note or the session id. An unreadable registry is said.
+- `claims` prints a `WARNING` under a lease whose holder has renewed more than
+  K times in a row (`--renewals K`, default 3) while another session waits in
+  line, naming the queue length. It never revokes anything: the holder may be
+  mid-merge, and the warning is the reader's cue to ask. A renewal made with an
+  empty line is not counted, and the count is stored in the lease
+  (`renewals`).
+
 ## The file lock (v0.16.0)
 
 Every read-modify-write on a lease, queue or message file runs under a short

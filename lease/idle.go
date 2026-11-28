@@ -287,6 +287,7 @@ func (s Store) takeOver(p string, body []byte, l Lease, owner string, now time.T
 	// wedging the resource for ever.
 	if cur.Owner == owner {
 		// Re-entrant: extend our own rather than fail.
+		l.Renewals = s.renewalsAfter(cur, l.Resource, owner)
 		w, err := s.write(p, l)
 		return w, err == nil, err
 	}
@@ -306,6 +307,23 @@ func (s Store) takeOver(p string, body []byte, l Lease, owner string, now time.T
 		s.recordTake(cur, owner, now)
 	}
 	return l, true, nil
+}
+
+// renewalsAfter is the Renewals count of cur once owner renews it now: one more
+// when someone else is waiting in line for the resource, none when nobody is. A
+// line that cannot be read leaves the count where it was -- neither growing it
+// on a guess nor erasing what was known.
+func (s Store) renewalsAfter(cur Lease, resource, owner string) int {
+	line, err := s.Line(resource)
+	if err != nil {
+		return cur.Renewals
+	}
+	for _, w := range line {
+		if w.Owner != owner {
+			return cur.Renewals + 1
+		}
+	}
+	return 0
 }
 
 // Take is one recorded take-over of an idle lease.
