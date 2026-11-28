@@ -111,34 +111,19 @@ func TestLeavingTheBareNameKeepsAPlaceForAnOrganisationEndingInIt(t *testing.T) 
 	wantQueued(t, err, "bob")
 }
 
-// The organisation holds, its clone directory is claimed (and the other way
-// round); go-tex and go-texinfo stay apart.
-func TestAnOrganisationBlocksItsCloneDirectory(t *testing.T) {
+// The clone directory "o-r" and its worktree "o-r-topic" are claimed
+// separately on purpose, in both orders, as "o/r" and the worktree already are.
+func TestACloneDirectoryDoesNotBlockItsWorktree(t *testing.T) {
 	for _, order := range [][2]string{
-		{"go-gitsafe", "go-gitsafe-gitsafe"},
-		{"go-gitsafe-gitsafe", "go-gitsafe"},
+		{"go-agentsync-agentsync", "go-agentsync-agentsync-fifo"},
+		{"go-agentsync-agentsync-fifo", "go-agentsync-agentsync"},
 	} {
 		s := store(t, time.Unix(1000, 0))
 		if _, err := s.Acquire(order[0], "alice", "", time.Hour); err != nil {
 			t.Fatal(err)
 		}
-		var held *Held
-		if _, err := s.Acquire(order[1], "bob", "", time.Hour); !errors.As(err, &held) {
-			t.Errorf("alice holds %s, bob claiming %s got %v; want a refusal", order[0], order[1], err)
-		}
-	}
-	for _, tc := range []struct {
-		org, dashed string
-		want        bool
-	}{
-		{"go-tex", "go-texinfo", false},
-		{"", "-x", false},
-		{"go-tex", "go-tex-", false},
-		{"go/tex", "go/tex-engine", false},
-		{"go-tex", "go/tex-engine", false},
-	} {
-		if dashedOrg(tc.org, tc.dashed) != tc.want {
-			t.Errorf("dashedOrg(%q, %q) = %v, want %v", tc.org, tc.dashed, !tc.want, tc.want)
+		if _, err := s.Acquire(order[1], "bob", "", time.Hour); err != nil {
+			t.Errorf("alice holds %s; bob claiming %s was refused: %v", order[0], order[1], err)
 		}
 	}
 }

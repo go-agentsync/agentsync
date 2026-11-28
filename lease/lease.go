@@ -287,19 +287,6 @@ func dashedBare(dashed, bare string) bool {
 	return len(dashed) > len(bare)+1 && strings.HasSuffix(dashed, "-"+bare)
 }
 
-// dashedOrg is the other half, for BLOCKING only (never SameRepository or
-// Leave, which delete state): the organisation org is a whole-segment dash
-// prefix of the one-segment name dashed ("go-gitsafe" and "go-gitsafe-gitsafe").
-// An organisation encloses its repositories, and the clone directory is one of
-// them. It over-blocks the same way (an org "go" against "go-tex"); accepted.
-// "go-tex" and "go-texinfo" stay apart: the prefix must be followed by a dash.
-func dashedOrg(org, dashed string) bool {
-	if org == "" || strings.Contains(org, "/") || strings.Contains(dashed, "/") {
-		return false
-	}
-	return len(dashed) > len(org)+1 && strings.HasPrefix(dashed, org+"-")
-}
-
 // SameRepository reports whether two NORMALISED keys name one repository under
 // the spellings this machine produces: the qualified `owner/repo`, the bare
 // `repo`, and the clone directory `owner-repo`. It is symmetric, and it is
@@ -370,9 +357,15 @@ func (s Store) overlapping(target, key, owner string, now time.Time) *Lease {
 // would be refused as Held cannot jump the line either.
 func overlaps(a, b string) bool {
 	return covers(a, b) || covers(b, a) || bareNames(a, b) || bareNames(b, a) ||
-		dashNames(a, b) || dashNames(b, a) || dashedBare(a, b) || dashedBare(b, a) ||
-		dashedOrg(a, b) || dashedOrg(b, a)
+		dashNames(a, b) || dashNames(b, a) || dashedBare(a, b) || dashedBare(b, a)
 }
+
+// ⛔ Not caught here, as on main: an organisation lease ("go-gitsafe") against a
+// claim on its clone directory ("go-gitsafe-gitsafe"). A string test cannot tell
+// that from a worktree "o-r-topic" or from an organisation "go" against "go-tex",
+// and one repository must not get two answers (a lease on "o/r" does not block
+// its worktree on purpose). It is caught at PUBLISH time instead: the gate asks
+// with the qualified key, which covers matches.
 
 // path maps a resource to a file name. The resource is normalised first, so two
 // spellings of one repository are one file. Slashes and anything else awkward
