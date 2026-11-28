@@ -113,6 +113,10 @@ jobs:
         run: GOOS=darwin GOARCH=amd64 go vet ./...
       - name: vet for windows
         run: GOOS=windows go vet ./...
+      # lease/flock_other.go (no OS lock) is behind !(unix || windows); solaris is
+      # a platform that takes it.
+      - name: vet for solaris
+        run: GOOS=solaris GOARCH=amd64 go vet ./lease/
 
       # ⛔ NOTHING HERE ASKED ABOUT VULNERABILITIES. This module has no
       # dependencies, which is exactly why it went unasked -- and the standard
