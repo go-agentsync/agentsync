@@ -472,12 +472,12 @@ lock. From v0.16.0 it is an OS advisory lock (`flock`; `LockFileEx` on Windows)
 on a sidecar `<file>.lock.flock` that is never removed, so the OS releases it
 when a session dies, even by `kill -9`, and sessions of v0.16.0 or later never
 remove each other's locks. The older `<file>.lock` is still created while the
-lock is held, so sessions running v0.15.0 or earlier see it as held.
+lock is held, so sessions running v0.15.x or earlier see it as held.
 
 **Until every session runs v0.16.0 or later, the old race remains**: two
-v0.15.0 sessions can still both remove a stale `.lock` and enter together, and one
+v0.15.x sessions can still both remove a stale `.lock` and enter together, and one
 can remove a v0.16.0 holder's `.lock` once it is older than two seconds. A
-v0.16.0 session also removes a live but slow v0.15.0 holder's `.lock` once it is
+v0.16.0 session also removes a live but slow v0.15.x holder's `.lock` once it is
 older than two seconds, so old and new can overlap. Upgrade all sessions of a
 shared directory together.
 
