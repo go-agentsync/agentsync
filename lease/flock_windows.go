@@ -21,6 +21,9 @@ func flockTryOS(f *os.File) (bool, error) {
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
 		return false, nil
 	}
+	if errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.Is(err, windows.ERROR_INVALID_FUNCTION) {
+		return false, errNoFlock
+	}
 	return err == nil, err
 }
 

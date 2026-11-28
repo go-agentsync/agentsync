@@ -12,6 +12,14 @@ import (
 	"time"
 )
 
+func ageLock(t *testing.T, lp string) {
+	t.Helper()
+	old := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(lp, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // lockHelperEnv makes this test binary act as a child process that takes the
 // lock on the store directory it names; see TestMain and lockHelper.
 const lockHelperEnv = "AGENTSYNC_LOCK_HELPER"
@@ -203,6 +211,104 @@ func TestLockReportsRealErrorsAndLetsGo(t *testing.T) {
 	unlock, err := s.lock(p) // the failed attempt did not keep the flock
 	if err != nil {
 		t.Fatalf("the failed attempt kept the lock: %v", err)
+	}
+	unlock()
+}
+
+// The lock holder is named in the timeout, so a person can act on a holder that
+// is stopped but alive (it keeps the lock until it dies, by design).
+func TestTimeoutNamesTheHolder(t *testing.T) {
+	shortLocks(t)
+	s := Store{Dir: t.TempDir()}
+	p := s.path("o/r")
+	unlock, err := s.lock(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	_, err = s.lock(p)
+	if err == nil || !strings.Contains(err.Error(), "held by pid="+strconv.Itoa(os.Getpid())) || !strings.Contains(err.Error(), "host=") {
+		t.Fatalf("the error must name the holder: %v", err)
+	}
+}
+
+// A flock taken on a sidecar that was unlinked and recreated while we waited
+// excludes nobody: it is let go and the file that is there is locked instead.
+func TestLockOnAReplacedSidecarIsLetGo(t *testing.T) {
+	shortLocks(t)
+	s := Store{Dir: t.TempDir()}
+	p := s.path("o/r")
+	fp := p + ".lock.flock"
+	old, err := os.OpenFile(fp, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if err := os.Remove(fp); err != nil { // unlinked: old is an orphan inode
+		t.Fatal(err)
+	}
+	if err := tryHold(old, fp, p+".lock", "flock:x"); !errors.Is(err, errReopen) {
+		t.Fatalf("a missing sidecar: %v", err)
+	}
+	if err := os.WriteFile(fp, nil, 0o644); err != nil { // recreated: a different inode
+		t.Fatal(err)
+	}
+	if err := tryHold(old, fp, p+".lock", "flock:x"); !errors.Is(err, errReopen) {
+		t.Fatalf("a replaced sidecar: %v", err)
+	}
+	if _, err := os.Stat(p + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a lock was made on the orphan: %v", err)
+	}
+
+	// And through lock(): the first flock lands on an orphan, then it recovers.
+	saved := flockTry
+	t.Cleanup(func() { flockTry = saved })
+	once := true
+	flockTry = func(f *os.File) (bool, error) {
+		ok, err := saved(f)
+		if once {
+			once = false
+			os.Remove(fp) // replaced after we opened it, before we checked
+			os.WriteFile(fp, nil, 0o644)
+		}
+		return ok, err
+	}
+	unlock, err := s.lock(p)
+	if err != nil {
+		t.Fatalf("lock must recover from a replaced sidecar: %v", err)
+	}
+	unlock()
+}
+
+// Where flock is not supported the call falls back to the O_EXCL file alone: it
+// still excludes, and a leftover of ours is no longer taken to be dead.
+func TestLockFallsBackWhereFlockIsUnsupported(t *testing.T) {
+	shortLocks(t)
+	s := Store{Dir: t.TempDir()}
+	p := s.path("o/r")
+	saved := flockTry
+	t.Cleanup(func() { flockTry = saved })
+	flockTry = func(*os.File) (bool, error) { return false, errNoFlock }
+	unlock, err := s.lock(p)
+	if err != nil {
+		t.Fatalf("must fall back, not fail: %v", err)
+	}
+	if _, err := s.lock(p); err == nil || !strings.Contains(err.Error(), "lock held") {
+		t.Fatalf("the O_EXCL file must still exclude: %v", err)
+	}
+	unlock()
+	// a fresh leftover with our prefix proves nothing without the flock
+	if err := os.WriteFile(p+".lock", []byte("flock:pid=1 host=x y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.lock(p); err == nil || !strings.Contains(err.Error(), "lock held") {
+		t.Fatalf("a fresh lock must not be removed: %v", err)
+	}
+	lockStale = time.Second
+	ageLock(t, p+".lock")
+	unlock, err = s.lock(p)
+	if err != nil {
+		t.Fatalf("an old one is removed: %v", err)
 	}
 	unlock()
 }

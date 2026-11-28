@@ -59,17 +59,27 @@ func (s Store) rm(p string) error {
 // contention for longer than lockWait is reported as "lock held".
 func (s Store) lock(p string) (unlock func(), err error) {
 	lp := p + ".lock"
-	f, err := os.OpenFile(lp+".flock", os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return func() {}, err
-	}
-	tok := lockPrefix + newToken()
+	fp := lp + ".flock"
+	host, _ := os.Hostname()
+	tok := fmt.Sprintf("%spid=%d host=%s %s", lockPrefix, os.Getpid(), host, newToken())
 	deadline := time.Now().Add(lockWait)
+	var f *os.File
 	// Bounded by the clock AND by a count of polls, so that neither can be
 	// mutated into waiting for ever; the count is generous because a poll
 	// takes at least a millisecond.
 	for poll := 0; poll < 20*int(lockWait/time.Millisecond)+20; poll++ {
-		err := tryHold(f, lp, tok)
+		if f == nil {
+			var oerr error
+			if f, oerr = os.OpenFile(fp, os.O_CREATE|os.O_RDWR, 0o644); oerr != nil {
+				return func() {}, oerr
+			}
+		}
+		err := tryHold(f, fp, lp, tok)
+		if errors.Is(err, errReopen) {
+			f.Close() // the sidecar was replaced under us: lock the one that is there
+			f = nil
+			continue
+		}
 		if err == nil {
 			return func() {
 				unlockIfMine(lp, tok)
@@ -87,13 +97,28 @@ func (s Store) lock(p string) (unlock func(), err error) {
 		time.Sleep(time.Millisecond)
 	}
 	f.Close()
-	return func() {}, fmt.Errorf("lease: %s: lock held for over %s", filepath.Base(p), lockWait)
+	// Name the holder, so a person can act: a holder that is stopped but alive
+	// (SIGSTOP, a debugger, a hung disk) keeps its lock until it dies, by design.
+	who := ""
+	if b, _ := os.ReadFile(lp); strings.HasPrefix(string(b), lockPrefix) {
+		who = " by " + strings.Fields(string(b))[0][len(lockPrefix):] + " " + strings.Fields(string(b))[1]
+	}
+	return func() {}, fmt.Errorf("lease: %s: lock held%s for over %s", filepath.Base(p), who, lockWait)
 }
 
-// lockPrefix marks an lp made by a release that also takes the flock.
+// lockPrefix marks an lp made by a release that also takes the flock; the rest
+// of the token is "pid=<n> host=<name> <random>".
 const lockPrefix = "flock:"
 
-var errBusy = errors.New("lease: lock busy")
+var (
+	errBusy = errors.New("lease: lock busy")
+	// errReopen: the flock was taken on a sidecar that is no longer the file at
+	// that name (unlinked and recreated while we waited), so it excludes nobody.
+	errReopen = errors.New("lease: lock file replaced")
+	// errNoFlock: this file system cannot flock (SMB, some FUSE): the call falls
+	// back to the O_EXCL file alone.
+	errNoFlock = errors.New("lease: no advisory locks here")
+)
 
 // flockTry is the platform's non-blocking exclusive lock; a variable so a test
 // can make it fail, which a real filesystem cannot be made to do portably.
@@ -101,13 +126,21 @@ var flockTry = flockTryOS
 
 // tryHold takes the flock and then lp. It returns nil holding both, errBusy
 // holding neither, or the real error holding neither.
-func tryHold(f *os.File, lp, tok string) error {
+func tryHold(f *os.File, fp, lp, tok string) error {
 	ok, err := flockTry(f)
+	excludes := flockExcludes
+	if errors.Is(err, errNoFlock) {
+		ok, err, excludes = true, nil, false // O_EXCL alone, and a leftover of ours proves nothing
+	}
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return errBusy
+	}
+	if excludes && !sameFile(f, fp) {
+		flockRelease(f)
+		return errReopen
 	}
 	err = createExclusive(lp, []byte(tok))
 	if err == nil {
@@ -118,10 +151,18 @@ func tryHold(f *os.File, lp, tok string) error {
 		return err
 	}
 	// lp exists and we hold the flock: only an old release can be inside.
-	if b, _ := os.ReadFile(lp); (flockExcludes && strings.HasPrefix(string(b), lockPrefix)) || isStale(lp) {
+	if b, _ := os.ReadFile(lp); (excludes && strings.HasPrefix(string(b), lockPrefix)) || isStale(lp) {
 		os.Remove(lp)
 	}
 	return errBusy
+}
+
+// sameFile is true when the open file f is the one now at path p. A flock taken
+// on an inode that has since been unlinked excludes nobody.
+func sameFile(f *os.File, p string) bool {
+	a, aerr := f.Stat()
+	b, berr := os.Stat(p)
+	return aerr == nil && berr == nil && os.SameFile(a, b)
 }
 
 // isStale is true when the file at p exists and is older than lockStale.

@@ -17,9 +17,16 @@ const flockExcludes = true
 // two opens in one process exclude each other, and the kernel drops it when the
 // process dies.
 func flockTryOS(f *os.File) (bool, error) {
-	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	return flockResult(syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+}
+
+// flockResult reads flock's error: busy, unsupported here (SMB, some FUSE), or real.
+func flockResult(err error) (bool, error) {
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return false, nil
+	}
+	if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOLCK) {
+		return false, errNoFlock
 	}
 	return err == nil, err
 }

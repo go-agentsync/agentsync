@@ -476,8 +476,22 @@ lock is held, so sessions running v0.15.0 or earlier see it as held.
 
 **Until every session runs v0.16.0 or later, the old race remains**: two
 v0.15.0 sessions can still both remove a stale `.lock` and enter together, and one
-can remove a v0.16.0 holder's `.lock` once it is older than two seconds. Upgrade
-all sessions of a shared directory together.
+can remove a v0.16.0 holder's `.lock` once it is older than two seconds. A
+v0.16.0 session also removes a live but slow v0.15.0 holder's `.lock` once it is
+older than two seconds, so old and new can overlap. Upgrade all sessions of a
+shared directory together.
+
+- **A holder that is stopped but alive** (SIGSTOP, a debugger, a hung disk) keeps
+  its lock until it dies: breaking a live holder was the defect. The `.lock`
+  holds `flock:pid=<n> host=<name> <token>`, and a wait that times out says
+  `lock held by pid=<n> host=<name>`, so you can act on it.
+- **File systems without flock** (some SMB and FUSE mounts: ENOTSUP, ENOLCK) fall
+  back, per call, to the `.lock` file alone, with its old race. Platforms
+  without a wired-in lock (neither unix nor Windows) always do.
+- **`<file>.lock.flock` sidecars accumulate** (one per resource ever locked) and
+  must never be deleted while any session runs: a session that has one open and
+  one that creates a new one would then hold "the same" lock on two files. To
+  clean up, stop every session that uses the directory, then delete them.
 
 ## Layout
 
