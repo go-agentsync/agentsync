@@ -218,6 +218,8 @@ jobs:
         run: go test -run '^$' -fuzz '^FuzzParseTells$' -fuzztime 20s ./lease
       - name: fuzz FuzzParseTakes
         run: go test -run '^$' -fuzz '^FuzzParseTakes$' -fuzztime 20s ./lease
+      - name: fuzz FuzzParseToken
+        run: go test -run '^$' -fuzz '^FuzzParseToken$' -fuzztime 20s ./lease
       - name: fuzz FuzzNormalizePath
         run: go test -run '^$' -fuzz '^FuzzNormalizePath$' -fuzztime 20s ./lease
       - name: fuzz FuzzParseRecords

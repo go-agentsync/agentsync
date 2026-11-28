@@ -492,10 +492,13 @@ shared directory together.
   should not be deleted while any session runs: a session that has one open and
   one that creates a new one would then hold "the same" lock on two files. Even
   then the second one waits while the first lives: it removes a `.lock` of
-  v0.16.0 or later only when its host is this host and its pid is not alive, so
-  a reused pid can only make it wait, never break in. (Platforms without a
-  process probe, and a store shared between machines, simply wait.) To clean up,
-  stop every session that uses the directory, then delete them.
+  v0.16.0 or later only when its host is this host and its pid is not alive, or
+  when the file is older than one minute (`lockAbandon`). The critical sections
+  take milliseconds, so a live holder is broken only if someone deleted its
+  sidecar AND it then stalled for over a minute; the age rule exists because
+  proof of death is sometimes impossible (a reused pid, a host renamed by DHCP,
+  a zombie), and a lock waiting for proof would wedge the resource for ever.
+  To clean up, stop every session that uses the directory, then delete them.
 
 ## Layout
 

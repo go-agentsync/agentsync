@@ -335,6 +335,45 @@ func TestHolderDeadReadsTheToken(t *testing.T) {
 	}
 }
 
+// Proof of death is sometimes impossible (reused pid, renamed host): a lock file
+// of ours older than lockAbandon is removed anyway, under the current flock; a
+// young one with a live pid is not.
+func TestAbandonedLockIsRemovedAndAYoungLiveOneIsNot(t *testing.T) {
+	shortLocks(t)
+	host, _ := os.Hostname()
+	host = hostLabel(host)
+	live := "flock:pid=" + strconv.Itoa(os.Getpid()) + " host=" + host + " r"
+	day := time.Now().Add(-24 * time.Hour)
+	for name, c := range map[string]struct {
+		body string
+		age  time.Time
+		gone bool
+	}{
+		"a day old, live pid, same host": {live, day, flockExcludes},
+		"a day old, another host":        {"flock:pid=1 host=elsewhere r", day, flockExcludes},
+		"a day old, unreadable":          {"flock:", day, flockExcludes},
+		"fresh, live pid":                {live, time.Now(), false},
+		"fresh, another host":            {"flock:pid=1 host=elsewhere r", time.Now(), false},
+		"a minute less a bit, live pid":  {live, time.Now().Add(-lockAbandon / 2), false},
+	} {
+		s := Store{Dir: t.TempDir()}
+		p := s.path("o/r")
+		if err := os.WriteFile(p+".lock", []byte(c.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p+".lock", c.age, c.age); err != nil {
+			t.Fatal(err)
+		}
+		unlock, err := s.lock(p)
+		if c.gone != (err == nil) {
+			t.Errorf("%s: lock error %v, want removed=%v", name, err, c.gone)
+		}
+		if err == nil {
+			unlock()
+		}
+	}
+}
+
 // While we hold the lock, the OS lock really is held (not only the lock file),
 // and a busy flock is busy even before its holder has made the lock file.
 func TestHeldLockHoldsTheFlockAndBusyIsBusy(t *testing.T) {

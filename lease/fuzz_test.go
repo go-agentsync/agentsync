@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -155,6 +156,38 @@ func FuzzParseTakes(f *testing.F) {
 		}
 		if len(ts) > len(lines) {
 			t.Fatalf("%d takes from %d lines", len(ts), len(lines))
+		}
+	})
+}
+
+// FuzzParseToken feeds the content of a `.lock` file, which any session (or an
+// older release, or a torn write) may have left. parseToken must never panic
+// (`flock:` alone once indexed past its fields); whatever it accepts has a
+// positive pid and a host without whitespace and reads back unchanged when
+// written again; and holderDead is never true for what it did not accept.
+func FuzzParseToken(f *testing.F) {
+	for _, s := range []string{
+		"flock:pid=7 host=h r", "flock:", "", "flock:pid=7", "flock:pid=7 host=h",
+		"flock:pid=7 host=h r extra", "flock:pid=x host=h r", "flock:pid=0 host=h r",
+		"flock:pid=-1 host=h r", "flock:pid=99999999999999999999 host=h r",
+		"flock:pid=7 host= r", "lock", "flock:pid=7\thost=h\nr",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, tok string) {
+		pid, host, ok := parseToken(tok)
+		if holderDead(tok) && !ok {
+			t.Fatalf("holderDead(%q) without a parse", tok)
+		}
+		if !ok {
+			return
+		}
+		if pid <= 0 || strings.ContainsAny(host, " \t\r\n\v\f") {
+			t.Fatalf("parseToken(%q) = %d, %q", tok, pid, host)
+		}
+		again := "flock:pid=" + strconv.Itoa(pid) + " host=" + host + " r"
+		if p2, h2, ok2 := parseToken(again); !ok2 || p2 != pid || h2 != host {
+			t.Fatalf("%q -> %d %q, but %q -> %d %q %v", tok, pid, host, again, p2, h2, ok2)
 		}
 	})
 }

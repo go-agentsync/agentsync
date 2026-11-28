@@ -102,7 +102,9 @@ func (s Store) lock(p string) (unlock func(), err error) {
 	// (SIGSTOP, a debugger, a hung disk) keeps its lock until it dies, by design.
 	who := ""
 	if b, _ := os.ReadFile(lp); strings.HasPrefix(string(b), lockPrefix) {
-		who = " by " + strings.Fields(string(b))[0][len(lockPrefix):] + " " + strings.Fields(string(b))[1]
+		if pid, h, ok := parseToken(string(b)); ok {
+			who = fmt.Sprintf(" by pid=%d host=%s", pid, h)
+		}
 	}
 	return func() {}, fmt.Errorf("lease: %s: lock held%s for over %s", filepath.Base(p), who, lockWait)
 }
@@ -152,12 +154,14 @@ func tryHold(f *os.File, fp, lp, tok string) error {
 		return err
 	}
 	// lp exists and we hold the flock: only an old release can be inside.
-	// A lock of ours is removed only when its holder is provably gone (this
-	// host, no such process): the flock cannot say so, because a sidecar that
-	// was unlinked and recreated lets us take it while the holder lives.
+	// A lock of ours is removed when its holder is provably gone (this host, no
+	// such process), or, holding the flock of the CURRENT sidecar, when it is
+	// older than lockAbandon. A young one with a live pid stays: the flock alone
+	// cannot say the holder is dead, because a sidecar that was unlinked and
+	// recreated lets us take it while the holder lives.
 	b, _ := os.ReadFile(lp)
 	if strings.HasPrefix(string(b), lockPrefix) {
-		if holderDead(string(b)) || (!excludes && isStale(lp)) {
+		if holderDead(string(b)) || (excludes && olderThan(lp, lockAbandon)) || (!excludes && isStale(lp)) {
 			os.Remove(lp)
 		}
 	} else if isStale(lp) {
@@ -170,21 +174,40 @@ func tryHold(f *os.File, fp, lp, tok string) error {
 // "dead" for any pid and see which tokens still read as held.
 var pidAliveFn = pidAlive
 
-// holderDead reads "flock:pid=<n> host=<name> <random>" and is true only when the
-// host is this one and the process is gone. Anything unreadable, another host or
-// a live (or reused) pid is held: a wrong answer can only make a taker wait.
-func holderDead(tok string) bool {
+// parseToken reads "flock:pid=<n> host=<name> <random>". It never panics and says
+// ok=false for anything else: too few or too many fields, a missing key, a pid
+// that is not a positive number.
+func parseToken(tok string) (pid int, host string, ok bool) {
 	f := strings.Fields(tok)
 	const pidKey = lockPrefix + "pid="
 	if len(f) != 3 || !strings.HasPrefix(f[0], pidKey) || !strings.HasPrefix(f[1], "host=") {
-		return false
+		return 0, "", false
 	}
 	pid, err := strconv.Atoi(f[0][len(pidKey):])
 	if err != nil || pid <= 0 {
+		return 0, "", false
+	}
+	return pid, f[1][len("host="):], true
+}
+
+// lockAbandon is the age at which a lock file of ours is taken to be abandoned
+// whatever its token says. The critical sections take milliseconds, so this
+// breaks a live holder only if someone deleted its sidecar AND it then stalled
+// for over a minute; it exists because proof of death is sometimes impossible (a
+// reused pid, a host renamed by DHCP, a zombie, EPERM) and a lock that waited
+// for proof would wedge the resource for ever.
+const lockAbandon = time.Minute
+
+// holderDead is true when the token names this host and a process that is gone.
+// Unreadable, another host or a live (or reused) pid is not dead: a wrong answer
+// here only makes a taker wait, and lockAbandon ends that wait.
+func holderDead(tok string) bool {
+	pid, h, ok := parseToken(tok)
+	if !ok {
 		return false
 	}
 	host, _ := os.Hostname()
-	return f[1][len("host="):] == hostLabel(host) && !pidAliveFn(pid)
+	return h == hostLabel(host) && !pidAliveFn(pid)
 }
 
 // hostLabel keeps the token's three fields apart when the name is empty.
@@ -204,9 +227,12 @@ func sameFile(f *os.File, p string) bool {
 }
 
 // isStale is true when the file at p exists and is older than lockStale.
-func isStale(p string) bool {
+func isStale(p string) bool { return olderThan(p, lockStale) }
+
+// olderThan is true when the file at p exists and was last written over d ago.
+func olderThan(p string, d time.Duration) bool {
 	info, err := os.Stat(p)
-	return err == nil && time.Since(info.ModTime()) > lockStale
+	return err == nil && time.Since(info.ModTime()) > d
 }
 
 // newToken is a random identity for one lock acquisition.
