@@ -311,9 +311,9 @@ func TestAQueueThatCannotBeLockedIsAnError(t *testing.T) {
 func TestALiveQueueLockIsWaitedOnNotIgnored(t *testing.T) {
 	t0 := time.Unix(1000, 0)
 	s, _ := clocked(t, t0)
-	saved := lockTries
-	lockTries = 3
-	t.Cleanup(func() { lockTries = saved })
+	saved := lockWait
+	lockWait = 3 * time.Millisecond
+	t.Cleanup(func() { lockWait = saved })
 	if err := os.WriteFile(s.queuePath("o/r")+".lock", []byte("lock"), 0o644); err != nil {
 		t.Fatal(err)
 	}

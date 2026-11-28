@@ -465,6 +465,20 @@ trace names the test, and the failure is unmissable. `go build` keeps the
 default — `testing.Testing()` is false there, and the binary grows 16,848 bytes
 (+0.34%), measured.
 
+## The file lock (v0.16.0)
+
+Every read-modify-write on a lease, queue or message file runs under a short
+lock. From v0.16.0 it is an OS advisory lock (`flock`; `LockFileEx` on Windows)
+on a sidecar `<file>.lock.flock` that is never removed, so the OS releases it
+when a session dies, even by `kill -9`, and sessions of v0.16.0 or later never
+remove each other's locks. The older `<file>.lock` is still created while the
+lock is held, so sessions running v0.15.0 or earlier see it as held.
+
+**Until every session runs v0.16.0 or later, the old race remains**: two
+v0.15.0 sessions can still both remove a stale `.lock` and enter together, and one
+can remove a v0.16.0 holder's `.lock` once it is older than two seconds. Upgrade
+all sessions of a shared directory together.
+
 ## Layout
 
     lease/            the expiring advisory lock, with its tests

@@ -1,23 +1,25 @@
 package lease
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // lockStale is how old a per-lease lock file may get before it is taken to be
 // the debris of a process that died inside the critical section, which is a few
-// file operations long. lockTries is how many 1 ms polls a caller makes for a
-// live lock before giving up. Variables so a test does not wait twenty seconds
-// to see the timeout; a bounded loop, not a clock, so the bound cannot be
-// mutated into waiting for ever.
+// file operations long (it matters only for a holder running a release older than
+// v0.16.0; see lock). lockWait is how long a caller polls for a live lock before
+// giving up. Variables so a test does not wait three seconds to see the timeout.
 var (
 	lockStale = 2 * time.Second
-	lockTries = 3000
+	lockWait  = 3 * time.Second
 )
 
 // rm removes a file; Store.remove replaces it in a test, because the failure it
@@ -36,23 +38,110 @@ func (s Store) rm(p string) error {
 //
 // The unlock it returns is never nil, so a caller that forgets to look at the
 // error still cannot crash on it -- and the tests, which look, can tell.
+//
+// Exclusion (#54). Between releases >= v0.16.0 it comes from an OS advisory lock
+// (flock; LockFileEx on Windows) on a sidecar file, lp+".flock", that is never
+// removed. The OS drops it when the holder dies, so these releases need no
+// staleness judgement among themselves, and nothing is ever removed by name on
+// somebody else's behalf. For releases before v0.16.0, which know only the
+// O_EXCL file, the holder ALSO creates that file (lp), holding a token; and while
+// it holds the flock it may remove an lp it finds, because
+//   - an lp that carries our prefix is the leftover of a holder that died (a live
+//     one would still hold the flock), and
+//   - any other lp is an old release's, taken once older than lockStale.
+//
+// Old releases still race EACH OTHER, and can remove a new holder's lp after
+// lockStale, exactly as before; the exclusion is complete once every session runs
+// >= v0.16.0. unlock removes lp only while it still holds our token, so a lock an
+// old release took over is not removed by us.
+//
+// A real error (no space, too many files, permission) is returned as itself; only
+// contention for longer than lockWait is reported as "lock held".
 func (s Store) lock(p string) (unlock func(), err error) {
 	lp := p + ".lock"
-	for try := 0; try < lockTries; try++ {
-		err := createExclusive(lp, []byte("lock"))
+	f, err := os.OpenFile(lp+".flock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return func() {}, err
+	}
+	tok := lockPrefix + newToken()
+	deadline := time.Now().Add(lockWait)
+	// Bounded by the clock AND by a count of polls, so that neither can be
+	// mutated into waiting for ever; the count is generous because a poll
+	// takes at least a millisecond.
+	for poll := 0; poll < 20*int(lockWait/time.Millisecond)+20; poll++ {
+		err := tryHold(f, lp, tok)
 		if err == nil {
-			return func() { os.Remove(lp) }, nil
+			return func() {
+				unlockIfMine(lp, tok)
+				flockRelease(f)
+				f.Close()
+			}, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
+		if !errors.Is(err, errBusy) {
+			f.Close()
 			return func() {}, err
 		}
-		if info, serr := os.Stat(lp); serr == nil && time.Since(info.ModTime()) > lockStale {
-			os.Remove(lp)
-			continue
+		if time.Now().After(deadline) {
+			break
 		}
 		time.Sleep(time.Millisecond)
 	}
-	return func() {}, fmt.Errorf("lease: %s: lock held for over %d polls", filepath.Base(p), lockTries)
+	f.Close()
+	return func() {}, fmt.Errorf("lease: %s: lock held for over %s", filepath.Base(p), lockWait)
+}
+
+// lockPrefix marks an lp made by a release that also takes the flock.
+const lockPrefix = "flock:"
+
+var errBusy = errors.New("lease: lock busy")
+
+// flockTry is the platform's non-blocking exclusive lock; a variable so a test
+// can make it fail, which a real filesystem cannot be made to do portably.
+var flockTry = flockTryOS
+
+// tryHold takes the flock and then lp. It returns nil holding both, errBusy
+// holding neither, or the real error holding neither.
+func tryHold(f *os.File, lp, tok string) error {
+	ok, err := flockTry(f)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errBusy
+	}
+	err = createExclusive(lp, []byte(tok))
+	if err == nil {
+		return nil
+	}
+	defer flockRelease(f)
+	if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	// lp exists and we hold the flock: only an old release can be inside.
+	if b, _ := os.ReadFile(lp); (flockExcludes && strings.HasPrefix(string(b), lockPrefix)) || isStale(lp) {
+		os.Remove(lp)
+	}
+	return errBusy
+}
+
+// isStale is true when the file at p exists and is older than lockStale.
+func isStale(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && time.Since(info.ModTime()) > lockStale
+}
+
+// newToken is a random identity for one lock acquisition.
+func newToken() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:]) // never fails since Go 1.24
+	return hex.EncodeToString(b[:])
+}
+
+// unlockIfMine removes the lock file only while it still holds tok.
+func unlockIfMine(lp, tok string) {
+	if got, err := os.ReadFile(lp); err == nil && string(got) == tok {
+		os.Remove(lp)
+	}
 }
 
 // takeOver is the part of Acquire that runs when the lease file exists: extend

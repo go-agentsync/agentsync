@@ -41,16 +41,16 @@ func writeLease(t *testing.T, s lease.Store, l lease.Lease) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := os.ReadDir(scratch.Dir)
+	entries, err := filepath.Glob(filepath.Join(scratch.Dir, "*.lease")) // not the lock's flock sidecar
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("scratch store: %v %v", entries, err)
 	}
-	b, err := os.ReadFile(filepath.Join(scratch.Dir, entries[0].Name()))
+	b, err := os.ReadFile(entries[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = got
-	if err := os.WriteFile(filepath.Join(s.Dir, entries[0].Name()), b, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.Dir, filepath.Base(entries[0])), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
