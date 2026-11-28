@@ -321,6 +321,7 @@ func TestHolderDeadReadsTheToken(t *testing.T) {
 		"flock:pid=-3 host=" + host + " r":      false,
 		"flock:pid=7 host=elsewhere r":          false,
 		"flock:pid=7 host=" + host + " r extra": false,
+		"7 host=" + host + " r":                 false, // a bare number is no token
 		"flock:pid=7 r":                         false,
 		"flock:7 host=" + host + " r":           false,
 		"flock:pid=7 " + host + " r":            false,
