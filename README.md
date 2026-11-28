@@ -290,6 +290,17 @@ deliberately does **not** collide with: a worktree topic
 separately on purpose), a deeper path, and any repository that merely contains
 a dash.
 
+The clone directory and the **bare** name (`go-gitsafe-gitsafe` and `gitsafe`)
+are one repository too, in both directions and in the waiting line. No
+qualified `owner/repo` key exists for that pair — the lease *is* the dashed
+spelling — so it is a suffix test by whole segment: the dashed name must end in
+`-` + the bare name. The dashed name is still never split. The test over-blocks
+on purpose in one case: a worktree topic equal to a bare name
+(`go-agentsync-agentsync-fifo` against `fifo`) is refused, because a conflict
+only sends a session to read `claims`, while two sessions silently sharing one
+repository is the failure this tool exists to prevent. `go-tex` still does not
+collide with `go-texinfo`, nor `info` with `go-texinfo`.
+
 A successful publish releases the lease under **whichever spelling it was taken
 under**, for the same reason: the session that claimed the clone directory is
 the session that merged, and a lease it cannot be relieved of is a lease that
