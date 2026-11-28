@@ -315,16 +315,17 @@ func TestHolderDeadReadsTheToken(t *testing.T) {
 	pidAliveFn = func(int) bool { return false }
 	t.Cleanup(func() { pidAliveFn = saved })
 	for tok, want := range map[string]bool{
-		"flock:pid=7 host=" + host + " r":  true,
-		"flock:pid=x host=" + host + " r":  false,
-		"flock:pid=0 host=" + host + " r":  false,
-		"flock:pid=-3 host=" + host + " r": false,
-		"flock:pid=7 host=elsewhere r":     false,
-		"flock:pid=7 r":                    false,
-		"flock:7 host=" + host + " r":      false,
-		"flock:pid=7 " + host + " r":       false,
-		"flock:":                           false,
-		"":                                 false,
+		"flock:pid=7 host=" + host + " r":       true,
+		"flock:pid=x host=" + host + " r":       false,
+		"flock:pid=0 host=" + host + " r":       false,
+		"flock:pid=-3 host=" + host + " r":      false,
+		"flock:pid=7 host=elsewhere r":          false,
+		"flock:pid=7 host=" + host + " r extra": false,
+		"flock:pid=7 r":                         false,
+		"flock:7 host=" + host + " r":           false,
+		"flock:pid=7 " + host + " r":            false,
+		"flock:":                                false,
+		"":                                      false,
 	} {
 		if got := holderDead(tok); got != want {
 			t.Errorf("(all dead) holderDead(%q) = %v, want %v", tok, got, want)

@@ -203,11 +203,8 @@ const lockAbandon = time.Minute
 // here only makes a taker wait, and lockAbandon ends that wait.
 func holderDead(tok string) bool {
 	pid, h, ok := parseToken(tok)
-	if !ok {
-		return false
-	}
 	host, _ := os.Hostname()
-	return h == hostLabel(host) && !pidAliveFn(pid)
+	return ok && h == hostLabel(host) && !pidAliveFn(pid)
 }
 
 // hostLabel keeps the token's three fields apart when the name is empty.
