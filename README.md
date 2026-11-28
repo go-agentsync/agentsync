@@ -493,6 +493,13 @@ shared directory together.
   than two seconds like a v0.15.x lock, never on the one-minute rule below (that
   holder holds no OS lock, so nothing excludes it): no worse than v0.15.x for
   that case, and no better.
+- **A waiter that fell back** (a transient ENOLCK or ENOTSUP on its own call)
+  still breaks a live `flock:` holder's `.lock` once it is older than
+  `lockStale` (two seconds), as v0.15.x did: a second way to break a live holder,
+  besides a deleted sidecar followed by a stall of over a minute.
+- **Containers or PID namespaces** that share both a hostname and the store
+  directory can read a live holder's pid as dead. That is unsupported, like a
+  network file system.
 - **The store must be on a LOCAL file system.** On NFS or CIFS without a real
   cross-host `flock`, or with clock skew between hosts, exclusion is not
   guaranteed. A lock file stamped in the future (a clock set back) still delays
