@@ -847,7 +847,8 @@ func claim(args []string) error {
 	fs := newFlags("claim")
 	ttl := fs.Duration("ttl", 45*time.Minute, "how long before anyone may take it")
 	note := fs.String("note", "", "what you are doing, for the next session to read")
-	wait := fs.Duration("wait", 0, "keep asking until the holder's lease lapses, up to this long")
+	wait := fs.Duration("wait", 0, "keep asking until the holder's lease lapses, up to this long, first come first served; "+
+		"a wait for an organisation overtaken for 2m by claims on its repositories then holds them back (at most 45m more) until its turn")
 	every := fs.Duration("every", 15*time.Second, "how often to ask again while --wait is set")
 	keep := fs.String("keep-lease", "", "why the lease must survive a successful ghmerge/ghrelease (otherwise it is released by them)")
 	// Flags anywhere, because `claim o/r --note "..."` is what a hand reaches
