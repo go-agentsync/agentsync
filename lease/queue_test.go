@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -622,6 +623,78 @@ func TestAStoreWithNoDirectoryHasNoLines(t *testing.T) {
 	s := Store{Dir: filepath.Join(t.TempDir(), "never-made")}
 	if got := s.Lines(); len(got) != 0 {
 		t.Errorf("Lines of a store that does not exist = %+v", got)
+	}
+}
+
+func TestReadLinesEmptyDirectoryIsEmptyWithoutError(t *testing.T) {
+	s, _ := clocked(t, time.Unix(1000, 0))
+	lines, unread, err := s.ReadLines()
+	if err != nil || unread != 0 || len(lines) != 0 {
+		t.Errorf("ReadLines(empty dir) = %v, %d, %v", lines, unread, err)
+	}
+}
+
+func TestReadLinesReturnsTheDirectoryError(t *testing.T) {
+	s := Store{Dir: filepath.Join(t.TempDir(), "never-made")}
+	if _, _, err := s.ReadLines(); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ReadLines(missing dir) err = %v, want ErrNotExist", err)
+	}
+	file := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := (Store{Dir: file}).ReadLines(); err == nil {
+		t.Error("ReadLines(a file as directory) err = nil")
+	}
+}
+
+func TestReadLinesCountsACorruptQueueFileInsteadOfReadingItAsEmpty(t *testing.T) {
+	s, now := clocked(t, time.Unix(1000, 0))
+	mustWait(t, s, "go-a/good", "alice", now.Add(time.Hour))
+	torn := filepath.Join(s.Dir, "go-b_torn.queue")
+	if err := os.WriteFile(torn, []byte(`[{"owner":"bo`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	huge := filepath.Join(s.Dir, "go-c_huge.queue")
+	if err := os.WriteFile(huge, append([]byte("["), make([]byte, maxQueueFile+1)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(s.Dir, "go-d_dir.queue")
+	if err := os.Mkdir(unreadable, 0o700); err != nil { // a directory named like a queue is skipped, not counted
+		t.Fatal(err)
+	}
+	lines, unread, err := s.ReadLines()
+	if err != nil || unread != 2 {
+		t.Errorf("ReadLines = _, %d, %v; want 2 unread (torn, huge), no error", unread, err)
+	}
+	if len(lines["go-a/good"]) != 1 {
+		t.Errorf("the readable line was lost: %+v", lines)
+	}
+	// The lenient readers keep their behaviour: a torn file is an empty queue.
+	if ws, err := s.readQueue(torn); ws != nil || err != nil {
+		t.Errorf("readQueue(torn) = %v, %v; want empty, nil", ws, err)
+	}
+	if got := s.Lines(); len(got) != 1 {
+		t.Errorf("Lines() = %+v", got)
+	}
+}
+
+func TestReadLinesSizeCapIsExactlySixtyFourKiB(t *testing.T) {
+	s, _ := clocked(t, time.Unix(1000, 0))
+	body := `[{"resource":"go-a/r","owner":"al","since":"2000-01-01T00:00:00Z","until":"2999-01-01T00:00:00Z"}]`
+	fill := func(n int) []byte { return []byte(body + strings.Repeat(" ", n-len(body))) } // JSON whitespace
+	qp := filepath.Join(s.Dir, "go-a_r.queue")
+	if err := os.WriteFile(qp, fill(maxQueueFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if lines, unread, err := s.ReadLines(); err != nil || unread != 0 || len(lines["go-a/r"]) != 1 {
+		t.Errorf("a queue file of exactly the cap: %v, %d, %v", lines, unread, err)
+	}
+	if err := os.WriteFile(qp, fill(maxQueueFile+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, unread, _ := s.ReadLines(); unread != 1 {
+		t.Errorf("a queue file one byte over the cap: unread = %d, want 1", unread)
 	}
 }
 

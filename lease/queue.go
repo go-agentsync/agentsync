@@ -63,6 +63,24 @@ func (s Store) queuePath(resource string) string {
 // file is an empty queue; so is a corrupt one, because a torn queue must not
 // wedge the resource -- the lease file follows the same rule.
 func (s Store) readQueue(qp string) ([]Waiter, error) {
+	ws, err := s.readQueueStrict(qp, 0)
+	if errors.Is(err, errCorruptQueue) {
+		return nil, nil
+	}
+	return ws, err
+}
+
+// errCorruptQueue marks a queue file that exists but is torn, not JSON, or
+// larger than maxQueueFile.
+var errCorruptQueue = errors.New("corrupt queue file")
+
+// maxQueueFile is the size above which ReadLines counts a queue file as
+// unread: it is a handful of lines, so more is not a queue.
+const maxQueueFile = 64 << 10
+
+// readQueueStrict is readQueue without the leniency: a corrupt file is an
+// error, so a caller that REPORTS can tell it from an empty queue.
+func (s Store) readQueueStrict(qp string, limit int64) ([]Waiter, error) {
 	b, err := os.ReadFile(qp)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -70,9 +88,12 @@ func (s Store) readQueue(qp string) ([]Waiter, error) {
 	if err != nil {
 		return nil, err
 	}
+	if limit > 0 && int64(len(b)) > limit {
+		return nil, fmt.Errorf("%w: over %d bytes", errCorruptQueue, limit)
+	}
 	var ws []Waiter
-	if json.Unmarshal(b, &ws) != nil {
-		return nil, nil
+	if err := json.Unmarshal(b, &ws); err != nil {
+		return nil, fmt.Errorf("%w: %v", errCorruptQueue, err)
 	}
 	sort.SliceStable(ws, func(i, j int) bool { return ws[i].Since.Before(ws[j].Since) })
 	return ws, nil
@@ -365,19 +386,37 @@ func (s Store) grantable(w Waiter, now time.Time) bool {
 
 // otherQueues reads every queue file in the store except skip. A directory that
 // cannot be listed yields none: it is not a line.
+//
+// This is the lenient reader the claim path uses: it must never wedge a
+// resource, so a directory or file it cannot read counts as no line. Anything
+// that REPORTS lines must use ReadLines instead.
 func (s Store) otherQueues(skip string) map[string][]Waiter {
-	out := map[string][]Waiter{}
-	entries, _ := os.ReadDir(s.Dir) // on an error, none: an unlistable directory holds no line
+	out, _, _ := s.scanQueues(skip, 0)
+	return out
+}
+
+// scanQueues reads every queue file except skip. It returns the directory read
+// error and the number of queue files it could not read or parse, rather than
+// dropping them; the files it could read are returned either way. limit > 0
+// counts a larger file as unread.
+func (s Store) scanQueues(skip string, limit int64) (out map[string][]Waiter, unread int, err error) {
+	out = map[string][]Waiter{}
+	entries, err := os.ReadDir(s.Dir)
 	for _, e := range entries {
 		qp := filepath.Join(s.Dir, e.Name())
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".queue") || qp == skip {
 			continue
 		}
-		if ws, err := s.readQueue(qp); err == nil && len(ws) > 0 {
+		ws, rerr := s.readQueueStrict(qp, limit)
+		if rerr != nil {
+			unread++
+			continue
+		}
+		if len(ws) > 0 {
 			out[qp] = ws
 		}
 	}
-	return out
+	return out, unread, err
 }
 
 // earliestPerOwner sorts by arrival and keeps each owner once, at its earliest
@@ -399,13 +438,28 @@ func earliestPerOwner(ws []Waiter) []Waiter {
 // earliest waiter asked for. `claims` prints them, including the line for a
 // resource nobody holds -- the one case where "why was I QUEUED" has no lease
 // row to hang from.
+//
+// Lines is lenient: an unreadable directory or file yields no line. A caller
+// that must not read "unreadable" as "empty" uses ReadLines.
 func (s Store) Lines() map[string][]Waiter {
-	out := map[string][]Waiter{}
+	out, _, _ := s.ReadLines()
+	return out
+}
+
+// ReadLines is Lines that says what it could not read. err is the error of
+// listing the store directory (errors.Is(err, fs.ErrNotExist) when it was never
+// created); unread counts queue files that exist but could not be read, are not
+// valid, or exceed 64 KiB. The lines found are returned whatever err and unread
+// are, but a caller must report a non-nil err or unread > 0 -- never as "no
+// one waits".
+func (s Store) ReadLines() (lines map[string][]Waiter, unread int, err error) {
+	lines = map[string][]Waiter{}
 	now := s.now()
-	for _, ws := range s.otherQueues("") {
+	qs, unread, err := s.scanQueues("", maxQueueFile)
+	for _, ws := range qs {
 		if l := live(ws, now); len(l) > 0 && l[0].Resource != "" {
-			out[l[0].Resource] = l
+			lines[l[0].Resource] = l
 		}
 	}
-	return out
+	return lines, unread, err
 }
