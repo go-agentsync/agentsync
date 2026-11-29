@@ -146,8 +146,13 @@ Each is now a tool's job:
   `o`), and a holder whose own lease expired or went idle queues like anyone. A
   waiter for another spelling counts only while it could be granted what it
   waits for: one waiting for the organisation `o`, blocked by a lease on `o/b`,
-  does not stop anyone taking a free `o/a` — so a wait for an organisation is
-  best effort, and claims on its free repositories can keep overtaking it.
+  does not stop anyone taking a free `o/a` — but only for its first 2 minutes
+  (`OrgWaitGrace`). Once an organisation waiter has waited longer, new claims
+  on any repository of `o` are refused `QUEUED`, naming it, so a busy
+  organisation cannot starve it; existing leases are untouched and drain or
+  expire, and then it acquires. The block ends when the waiter's place lapses
+  (a dead waiter stops blocking) and in any case 45 minutes after the grace
+  (`OrgWaitCap`, one lease lifetime), after which the wait is best effort again.
   Winning a lease leaves the line for it under every spelling and for what it
   encloses, never for what encloses it. A place lives three retries (at
   least 3 minutes, at most 10) and never more than 3 minutes past its wait's

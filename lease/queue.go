@@ -283,8 +283,9 @@ func ahead(ws []Waiter, owner string) []Waiter {
 // -- carol holding `gitsafe` was QUEUED, asking for go-gitsafe/gitsafe, behind
 // bob, who waited only because of her.
 //
-// The price is that a waiter for an organisation is served best effort: claims
-// on its free repositories keep being granted while one of them is held.
+// The price is that a waiter for an organisation is served best effort for its
+// first OrgWaitGrace: claims on its free repositories keep being granted while
+// one of them is held. After that, orgWaiterBlocks counts it, up to OrgWaitCap.
 //
 // position is for Wait's count, read while the resource is still held: nobody
 // ahead can be granted it then, yet a waiter for the same key is still ahead.
@@ -296,11 +297,40 @@ func (s Store) waitersAhead(resource, owner string, now time.Time, position bool
 	key := Normalize(resource)
 	var line []Waiter
 	for _, w := range live(merged, now) {
-		if w.Resource == "" || (position && Normalize(w.Resource) == key) || s.grantable(w, now) {
+		if w.Resource == "" || (position && Normalize(w.Resource) == key) || s.grantable(w, now) ||
+			orgWaiterBlocks(w, key, now) {
 			line = append(line, w)
 		}
 	}
 	return ahead(earliestPerOwner(line), owner), nil
+}
+
+// OrgWaitGrace is how long a waiter for an ORGANISATION may be overtaken by
+// claims on that organisation's free repositories; OrgWaitCap is how long, after
+// that, it may hold them back (issue #55). A busy organisation otherwise starved
+// the waiter for ever: some repository of it was always leased.
+//
+// Past the grace, a new claim on a repository of the organisation is QUEUED
+// behind the waiter although a lease still blocks the waiter itself. Existing
+// leases are untouched: they drain or expire, and then the waiter acquires. The
+// block ends at the cap (one lease lifetime, 45 minutes) so a waiter that cannot
+// get in -- a lease renewed again and again -- never freezes the organisation;
+// a waiter that died stops blocking at its Until, as every place does.
+const (
+	OrgWaitGrace = 2 * time.Minute
+	OrgWaitCap   = 45 * time.Minute
+)
+
+// orgWaiterBlocks reports whether w, a waiter for an organisation enclosing key
+// (a strictly narrower resource), has waited past the grace and not past the
+// cap. Its place is live: the caller has filtered by Until.
+func orgWaiterBlocks(w Waiter, key string, now time.Time) bool {
+	wk := Normalize(w.Resource)
+	if wk == key || !covers(wk, key) {
+		return false
+	}
+	age := now.Sub(w.Since)
+	return age > OrgWaitGrace && age <= OrgWaitGrace+OrgWaitCap
 }
 
 // merged is resource's own queue, which must be readable, plus the waiters of
