@@ -91,3 +91,19 @@ func TestTheCapEndsTheBlock(t *testing.T) {
 		t.Fatalf("past the cap the organisation is still frozen: %v", err)
 	}
 }
+
+// Only a waiter for what ENCLOSES the claim can hold it back: one waiting for the
+// very same repository, blocked by the caller's own lease under another spelling,
+// is not an organisation waiter however old its place is (review of #53, round 3).
+func TestOnlyAnEnclosingWaiterBlocksAfterTheGrace(t *testing.T) {
+	t0 := time.Unix(1_000_000, 0)
+	s, now := clocked(t, t0)
+	if _, err := s.Acquire("gitsafe", "carol", "", 45*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	mustWait(t, s, "go-gitsafe/gitsafe", "bob", t0.Add(24*time.Hour))
+	*now = t0.Add(10 * time.Minute)
+	if _, err := s.Acquire("go-gitsafe/gitsafe", "carol", "", time.Minute); err != nil {
+		t.Fatalf("a same-repository waiter held back its blocker: %v", err)
+	}
+}
