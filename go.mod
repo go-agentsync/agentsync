@@ -17,7 +17,7 @@ go 1.27.4
 
 require (
 	github.com/go-agentsync/agentscope v0.27.0
-	github.com/go-gitsafe/gitsafe v0.88.0
-	golang.org/x/mod v0.43.0
-	golang.org/x/sys v0.50.0
+	github.com/go-gitsafe/gitsafe v0.91.0
+	golang.org/x/mod v0.44.0
+	golang.org/x/sys v0.51.0
 )
