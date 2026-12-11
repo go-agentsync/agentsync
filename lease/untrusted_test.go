@@ -355,3 +355,33 @@ func TestALeaseWeAreNotAllowedToOpenIsNotAHolder(t *testing.T) {
 		t.Errorf("alice's lease was removed under her: %v", serr)
 	}
 }
+
+// ⛔ A lease that is GONE is not a lease we failed to read, and the difference
+// hides where nobody looks for it: wrapping keeps errors.Is(err, os.ErrNotExist)
+// true on BOTH sides, so the only thing that changes is whether ErrUnread also
+// matches -- which is precisely what every caller branches on. Drop the
+// distinction and a session that releases its claim between List's ReadDir and
+// the read behind it makes the gate refuse every publish on this machine, over
+// a file that is not there to be found.
+//
+// The mutation sweep found this one by deleting the branch, and nothing was red:
+// that is the whole reason this test exists.
+func TestALeaseThatIsGoneIsNotALeaseWeFailedToRead(t *testing.T) {
+	s := store(t, time.Unix(1000, 0))
+	_, err := s.read(s.path("o/r"))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read of an absent lease = %v, want os.ErrNotExist", err)
+	}
+	if errors.Is(err, ErrUnread) {
+		t.Fatalf("an absent lease was reported as one nobody could read: %v", err)
+	}
+	// A dangling link is that race made deterministic: ReadDir lists the name,
+	// and the open behind it finds nothing -- exactly what a release between the
+	// two leaves behind.
+	if err := os.Symlink(filepath.Join(s.Dir, "gone"), filepath.Join(s.Dir, "stale.lease")); err != nil {
+		t.Skip("no symlinks here")
+	}
+	if _, cerr := s.Covering("o/r"); cerr != nil {
+		t.Errorf("Covering refused over a lease that is simply gone: %v", cerr)
+	}
+}
