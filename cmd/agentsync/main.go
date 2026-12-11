@@ -191,11 +191,17 @@ func projectSlug(dir string) string {
 // of a file some other session wrote, so it carries whatever that session's
 // environment held. Sanitising at each print site instead would be a rule to
 // remember at every new one; this is the funnel.
-func short(o string) string {
+// Two rules met in this function and neither one stayed readable: trimming is
+// about SHAPE (is this a UUID?) and Display is about PROVENANCE (who wrote it?).
+// They are separated so that each has one home -- and so the trimming rule still
+// returns what it always returned, with Display wrapped around it once.
+func short(o string) string { return lease.Display(trimSessionID(o)) }
+
+func trimSessionID(o string) string {
 	if len(o) == 36 && strings.Count(o, "-") == 4 {
-		return lease.Display(o[:8])
+		return o[:8]
 	}
-	return lease.Display(o)
+	return o
 }
 
 func store() lease.Store {
