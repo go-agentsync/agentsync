@@ -2,6 +2,7 @@ package lease
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,8 +28,11 @@ import (
 //   - a lease that parses always names a resource and an owner (the gate decides
 //     on those two fields; an ownerless lease must read as torn, not as held);
 //   - a lease that parses survives a write and a read back unchanged;
-//   - a directory holding the file is either listed or reported unreadable by
-//     Covering, never silently treated as empty over a file nobody could read.
+//   - Covering never answers silently over a file nobody READ: whatever read()
+//     refuses with ErrUnread, Covering refuses too. A torn file is the other
+//     case and the opposite answer -- it was read, it is not a lease, and since
+//     leases are linked into place whole it holds nothing, so Covering skips it
+//     exactly as List does.
 func FuzzParseLease(f *testing.F) {
 	for _, s := range []string{
 		`{"resource":"o/r","owner":"a","pid":1,"acquired":"2026-11-22T20:00:00Z","expires":"2026-11-22T20:45:00Z"}`,
@@ -47,10 +51,21 @@ func FuzzParseLease(f *testing.F) {
 			t.Fatal(err)
 		}
 		l, err := s.read(p)
-		_, cerr := s.Covering("o/r")
-		if err != nil {
+		got, cerr := s.Covering("o/r")
+		if errors.Is(err, ErrUnread) {
 			if cerr == nil {
-				t.Fatalf("Covering answered over a file read() refused: %q", data)
+				t.Fatalf("Covering answered over a file read() never read: %q", data)
+			}
+			return
+		}
+		if err != nil {
+			// Torn: read, and not a lease. It must not become a holder, and it
+			// must not stop Covering answering about the rest of the directory.
+			if cerr != nil {
+				t.Fatalf("a torn file was reported as unreadable: %v (from %q)", cerr, data)
+			}
+			if len(got) != 0 {
+				t.Fatalf("a torn file was returned as a lease: %+v (from %q)", got, data)
 			}
 			return
 		}

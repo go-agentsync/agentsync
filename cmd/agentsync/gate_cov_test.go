@@ -102,6 +102,11 @@ func TestGateResourcesOnTheCommandLine(t *testing.T) {
 }
 
 // holder reads nothing from a store that is missing or unreadable: nobody holds.
+// ⛔ A TORN FILE IS NOT IN THAT CLASS, and asserting that it was hid a defect of
+// its own: this test used to require that one stray `{not json` beside a live
+// lease made holder() answer "nobody", so anyone could erase a real holder's
+// verdict by dropping a file in the shared directory. Covering skips torn files
+// now -- they were never written by this tool -- and the live lease survives.
 func TestHolderOfAMissingOrTornStoreIsNil(t *testing.T) {
 	env, s := gateFixture(t)
 	env.owner = me
@@ -114,8 +119,8 @@ func TestHolderOfAMissingOrTornStoreIsNil(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.Dir, "torn.lease"), []byte("{not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if h := env.holder("o/r"); h != nil {
-		t.Fatalf("a torn lease is not a verdict, got %v", h)
+	if h := env.holder("o/r"); h == nil || h.Owner != them {
+		t.Fatalf("a torn file beside a live lease erased its holder, got %v", h)
 	}
 	gone := env
 	gone.store = lease.Store{Dir: filepath.Join(t.TempDir(), "absent")}

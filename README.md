@@ -438,16 +438,24 @@ claim and every gate reads all of it. So the cost of what one session writes
 there is paid by everybody else's next claim, and no privilege is needed to
 write it — only a file in a directory everyone already uses.
 
-Three bounds follow, and each one is read-side, because checking on the way in
+Four rules follow. Each bound is read-side, because checking on the way in
 proves nothing about a file that was never written through this tool:
 
 - **Work is linear in the input.** `Normalize` strips every leading scheme in
   one pass. Written as one strip per pass of its fixpoint loop, 128 KiB of
   repeated `https://` did not finish in 10 seconds — measured — and that is the
   whole fleet stalled on one file.
-- **A resource is at most 512 bytes and a lease file at most 64 KiB.** Past
-  either, the record is not a holder: it blocks nobody and no gate decides on
-  it, exactly like the torn file the reader already tolerates.
+- **A resource is at most 512 bytes and a lease file at most 64 KiB** — on the
+  way out *and* on the way in, since a reader-only bound would let `claim
+  --note "<70 KiB>"` write a lease this tool could not read back.
+- **A file this tool never read is not a file nobody holds.** A *torn* record
+  was read and is not a lease; leases are linked into place whole, so it was
+  never one of ours and it holds nothing. A file that broke a bound is the
+  opposite case — nobody here has seen the bytes that would say *alice holds
+  this until 16:00* — so `agentsync` refuses it instead of deleting it and
+  taking the resource, and the publish gate refuses rather than waving everyone
+  through. It wedges that resource until a human looks, which is the lesser
+  failure and the only visible one: the error names the file.
 - **Holder text is spelled out before it is printed.** `Owner`, `Resource` and
   `Note` are chosen by another session and land in refusals, in `claims`, and
   in the notices the gate hands to *another session's model*. An escape

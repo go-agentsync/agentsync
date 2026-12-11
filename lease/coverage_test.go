@@ -371,8 +371,23 @@ func TestListAndCoveringOnAbsentUnreadableAndTornDirectories(t *testing.T) {
 	if got, err := s.List(); err != nil || len(got) != 1 {
 		t.Errorf("List = %v, %v; a torn file must be skipped, not fatal", got, err)
 	}
-	if _, err := s.Covering("o/r"); err == nil || !strings.Contains(err.Error(), "torn.lease is unreadable") {
-		t.Errorf("Covering over a torn file = %v; it may be the holder, so it must not answer", err)
+	// Covering skips it exactly as List does, and still answers about alice.
+	// This asserted the reverse while Covering was the only place in the package
+	// that called a torn file a holder; see Covering's own comment.
+	got, err := s.Covering("o/r")
+	if err != nil {
+		t.Errorf("Covering over a torn file = %v; a file that parses as nothing was never one of ours", err)
+	}
+	if len(got) != 1 || got[0].Owner != "alice" {
+		t.Errorf("Covering = %+v; the torn file beside alice's lease must change nothing", got)
+	}
+	// What it never READ is the other answer: it refuses, and names the file.
+	big := `{"resource":"o/r","owner":"mallory","expires":"2099-01-01T00:00:00Z"}` + strings.Repeat(" ", MaxLeaseFile)
+	if err := os.WriteFile(filepath.Join(s.Dir, "unread.lease"), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Covering("o/r"); !errors.Is(err, ErrUnread) || !strings.Contains(err.Error(), "unread.lease") {
+		t.Errorf("Covering over a file it never read = %v; it may be the holder, so it must not answer", err)
 	}
 }
 

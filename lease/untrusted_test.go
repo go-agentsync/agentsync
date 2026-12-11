@@ -106,8 +106,27 @@ func TestAnAbsurdlyLongResourceIsRefused(t *testing.T) {
 
 // A read that fails part way through a file already opened is not provokable
 // from a test's own filesystem, and it is exactly the case where "no lease" and
-// "a lease I could not read" must not be confused: the reader treats it as not
-// a holder, which is the safe answer everywhere else in this file too.
+// "a lease I could not read" must not be confused.
+//
+// ⛔ THIS TEST USED TO ASSERT THE OPPOSITE OF WHAT IT ASSERTS NOW, and that is
+// why the defect it covers shipped. Its last lines read:
+//
+//	// And the claim it would have blocked goes through, rather than the whole
+//	// fleet stopping on one unreadable file.
+//	if _, err := s.Acquire("o/r", "bob", "", time.Hour); err != nil {
+//		t.Errorf("an unreadable lease blocked a claim: %v", err)
+//	}
+//
+// -- a green assertion that alice's live lease is handed to bob the moment her
+// file cannot be read. The reasoning behind it is not silly ("one bad file must
+// not stop the fleet"), which is exactly how it survived a review and a mutation
+// sweep: the sweep asks whether removing a guard breaks a test, and here the
+// test WANTED the guard gone. A test is an assertion about what is right, and a
+// wrong one makes every tool below it wrong in the same direction.
+//
+// What is right is the distinction the file now draws: a record we READ and did
+// not understand is torn, and torn files are replaced; a file we never read is
+// ErrUnread, and its resource is not ours to give away.
 func TestALeaseThatCannotBeReadIsNotAHolder(t *testing.T) {
 	s := store(t, time.Unix(1000, 0))
 	if _, err := s.Acquire("o/r", "alice", "", time.Hour); err != nil {
@@ -130,40 +149,45 @@ func TestALeaseThatCannotBeReadIsNotAHolder(t *testing.T) {
 	if !strings.Contains(err.Error(), "the disk went away") {
 		t.Errorf("the read failure was reported as %q; it must name the failure, not the shape of what was not read", err)
 	}
-	// And the claim it would have blocked goes through, rather than the whole
-	// fleet stopping on one unreadable file.
-	if _, err := s.Acquire("o/r", "bob", "", time.Hour); err != nil {
-		t.Errorf("an unreadable lease blocked a claim: %v", err)
+	if !errors.Is(err, ErrUnread) {
+		t.Errorf("a read that failed is not in ErrUnread: %v", err)
+	}
+	// And alice keeps her lease: bob is refused, and told what to do about it.
+	_, aerr := s.Acquire("o/r", "bob", "", time.Hour)
+	if aerr == nil {
+		t.Fatal("bob took a resource over a file this tool never read")
+	}
+	if !strings.Contains(aerr.Error(), "remove it by hand") {
+		t.Errorf("the refusal was %q; it must say what a human has to do, because nothing else will clear it", aerr)
+	}
+	// ⛔ And the file is still there. Removing it and THEN refusing would be the
+	// same loss with a better error message: the next call finds nothing and
+	// takes the resource.
+	if _, serr := os.Stat(s.path("o/r")); serr != nil {
+		t.Errorf("alice's lease was removed on the way to the refusal: %v", serr)
 	}
 }
 
 // A lease file is written by another session, so `Acquire` refusing an absurd
 // resource proves nothing about what a READER must survive: the file can be
-// written straight into the directory. Both bounds are therefore read-side too,
-// and a file that breaks them is treated as what it is -- not a holder --
-// exactly like the torn file the reader already tolerates.
-func TestAHostileLeaseFileIsNotAHolder(t *testing.T) {
+// written straight into the directory. Both bounds are therefore read-side too.
+//
+// What happens to the file then is the whole question, and the answer is not
+// one answer. A record this tool READ and did not understand is torn: nothing
+// whole was ever written there, so it holds nothing and the claim it would have
+// collided with goes through. That is this test. The file it never read is the
+// next one, and it gets the opposite answer.
+func TestATornLeaseFileIsNotAHolder(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
-		// ⛔ The long resource has to be one that WOULD collide, or the test
-		// passes for the wrong reason: `o/` + 512 r's is simply a different
-		// repository, and a claim on `o/r` goes through whatever the reader
-		// does with it. A deeper path under `o/r` is inside the claim.
-		{"a resource no repository has", `{"resource":"o/r/` + strings.Repeat("x", MaxResourceLen) + `","owner":"mallory","expires":"2099-01-01T00:00:00Z"}`},
-		{"a file larger than any lease", `{"resource":"o/r","owner":"mallory","note":"` + strings.Repeat("x", MaxLeaseFile) + `","expires":"2099-01-01T00:00:00Z"}`},
-		// ⛔ The case above does not measure the size refusal: cut at the limit,
-		// its JSON is torn mid-string and the parser refuses it anyway, so the
-		// test passed with the bound removed (mutsweep, lease.go:599, SURVIVED).
-		// Padding with SPACES is what tells them apart -- JSON allows trailing
-		// whitespace, so a record that is valid in its first bytes and megabytes
-		// long on disk is accepted as a holder the moment the bound goes, and
-		// every reader of this directory pays for its size.
-		{"a valid record padded past the limit", `{"resource":"o/r","owner":"mallory","expires":"2099-01-01T00:00:00Z"}` + strings.Repeat(" ", MaxLeaseFile)},
+		{"nothing at all", ""},
+		{"a fragment of JSON", `{"resource":"o/r","own`},
+		{"JSON that is not a lease", `[1,2,3]`},
+		{"a record with no owner", `{"resource":"o/r","expires":"2099-01-01T00:00:00Z"}`},
 	} {
 		s := store(t, time.Unix(1000, 0))
 		if err := os.WriteFile(filepath.Join(s.Dir, "hostile.lease"), []byte(tc.body), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		// It blocks nobody: the claim it would have collided with goes through.
 		if _, err := s.Acquire("o/r", "alice", "", time.Hour); err != nil {
 			t.Errorf("%s: it was read as a holder and refused a claim: %v", tc.name, err)
 		}
@@ -174,5 +198,160 @@ func TestAHostileLeaseFileIsNotAHolder(t *testing.T) {
 				t.Errorf("%s: List returned it: %+v", tc.name, l)
 			}
 		}
+	}
+}
+
+// ⛔ AND THE FILE THIS TOOL DECLINED TO READ STOPS THE CLAIM. This test asserted
+// the reverse until the fix -- "it blocks nobody", in the same table as the torn
+// files above -- and the CHANGELOG and README said so in those words.
+//
+// The reasoning was that a hostile file must not be able to wedge the fleet.
+// Its cost is the other way round: `hostile.lease` here may be a complete, live
+// claim on `o` or on `o/r` itself, written by a session whose --note was long,
+// and walking past it hands a held resource to the next caller with nothing
+// logged and nobody told. A wedge is loud, names the file, and one `rm` ends it.
+//
+// The cases below are the spellings of "not read": a record whose resource is
+// past the bound (it PARSED -- something wrote a whole lease there), a record
+// whose note is past the FILE bound, and a record valid in its first bytes and
+// padded past that bound. The last one is the only one that measures the bound
+// rather than something downstream of it: padding is SPACES, which JSON allows,
+// so a record megabytes long on disk is a holder the moment the bound goes.
+// ⛔ The note case is NOT that measurement, which is why it is not alone here:
+// drop the bound and the parser refuses it anyway, its string cut mid-escape
+// (mutsweep, lease.go:599, SURVIVED when this test held that case only).
+func TestALeaseFileThisToolDidNotReadStopsTheClaim(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		// The long resource has to be one that WOULD collide, or the test passes
+		// for the wrong reason: `o/` + 512 r's is simply a different repository.
+		// A deeper path under `o/r` is inside the claim.
+		{"a resource no repository has", `{"resource":"o/r/` + strings.Repeat("x", MaxResourceLen) + `","owner":"mallory","expires":"2099-01-01T00:00:00Z"}`},
+		{"a note larger than any lease file", `{"resource":"o/r","owner":"mallory","note":"` + strings.Repeat("x", MaxLeaseFile) + `","expires":"2099-01-01T00:00:00Z"}`},
+		{"a valid record padded past the limit", `{"resource":"o/r","owner":"mallory","expires":"2099-01-01T00:00:00Z"}` + strings.Repeat(" ", MaxLeaseFile)},
+	} {
+		s := store(t, time.Unix(1000, 0))
+		p := filepath.Join(s.Dir, "hostile.lease")
+		if err := os.WriteFile(p, []byte(tc.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.Acquire("o/r", "alice", "", time.Hour)
+		if err == nil {
+			t.Fatalf("%s: the claim went through over a file this tool never read", tc.name)
+		}
+		if !errors.Is(err, ErrUnread) {
+			t.Errorf("%s: the refusal is not in ErrUnread: %v", tc.name, err)
+		}
+		if !strings.Contains(err.Error(), "remove it by hand") {
+			t.Errorf("%s: the refusal was %q; nothing clears this but a human, so it has to say so", tc.name, err)
+		}
+		// It is still not a lease: a gate that lists them sees nothing to decide
+		// on, which is why the gate has its own refusal (see cmd/agentsync).
+		ls, _ := s.List()
+		for _, l := range ls {
+			if l.Owner == "mallory" {
+				t.Errorf("%s: List returned it: %+v", tc.name, l)
+			}
+		}
+	}
+}
+
+// The note is bounded where it is WRITTEN, and that is the whole lesson of the
+// first version of this change: it bounded the file on the way in and on the way
+// out, bounded only `resource` on the way to disk, and so let `agentsync claim
+// o/r --note "<70 KiB>"` write a lease the tool could no longer read back. At
+// that point the holder's own file was ErrUnread to every session including its
+// own -- and before takeOver learned to refuse those, the next session simply
+// took the resource.
+func TestANoteTooLongForTheFileIsRefused(t *testing.T) {
+	s := store(t, time.Unix(1000, 0))
+	long := strings.Repeat("x", MaxNoteLen+1)
+	if _, err := s.Acquire("o/r", "alice", long, time.Hour); err == nil {
+		t.Fatalf("a note of %d bytes was accepted", len(long))
+	}
+	if _, err := s.AcquireKeep("o/r", "alice", "", long, time.Hour); err == nil {
+		t.Fatalf("a keep reason of %d bytes was accepted", len(long))
+	}
+	// ⛔ Refused BEFORE anything is written: a refusal that leaves a file behind
+	// is the defect in another spelling.
+	if _, err := os.Stat(s.path("o/r")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the refused claim left a file behind: %v", err)
+	}
+	// And the bound is the one the reader uses, not a tidier one: a note AT the
+	// limit goes through and reads back whole.
+	ok := strings.Repeat("x", MaxNoteLen)
+	if _, err := s.Acquire("o/r", "alice", ok, time.Hour); err != nil {
+		t.Fatalf("a note of %d bytes was refused: %v", len(ok), err)
+	}
+	got, err := s.read(s.path("o/r"))
+	if err != nil {
+		t.Fatalf("this tool wrote a lease it cannot read back: %v", err)
+	}
+	if got.Note != ok {
+		t.Errorf("the note came back as %d bytes, not %d", len(got.Note), len(ok))
+	}
+}
+
+// Every field bounded one by one still does not bound the RECORD: `owner` has no
+// bound of its own -- it is whatever a session calls itself -- so the last gate
+// before the disk is the one that asks whether what we are about to write is
+// something we could read back. Both paths that write go through it, because a
+// renewal marshals the same fields a claim did and a field added later would
+// otherwise reach the disk unmeasured.
+func TestALeaseTooLargeToReadBackIsNeverWritten(t *testing.T) {
+	s := store(t, time.Unix(1000, 0))
+	huge := strings.Repeat("a", MaxLeaseFile)
+	_, err := s.Acquire("o/r", huge, "", time.Hour)
+	if err == nil {
+		t.Fatalf("an owner of %d bytes was written", len(huge))
+	}
+	if !errors.Is(err, ErrOversize) {
+		t.Errorf("the refusal is not ErrOversize: %v", err)
+	}
+	if _, serr := os.Stat(s.path("o/r")); !errors.Is(serr, os.ErrNotExist) {
+		t.Errorf("a record this tool cannot read back reached the disk: %v", serr)
+	}
+	// The renewal path answers the same way, asked directly: nothing reaches it
+	// through Acquire today, which is exactly why it is asserted here rather
+	// than trusted.
+	if _, werr := s.write(s.path("o/r"), Lease{Resource: "o/r", Owner: huge}); !errors.Is(werr, ErrOversize) {
+		t.Errorf("write accepted a record of its own: %v", werr)
+	}
+}
+
+// ⛔ A lease we are not allowed to OPEN is the same case as one we cannot read
+// through: the bytes were never seen, so the holder written in them is unknown,
+// and the one answer that must not come out of it is "nobody holds this". The
+// sibling case -- a read that fails part way -- is
+// TestALeaseThatCannotBeReadIsNotAHolder, which has to stub readAll because no
+// input provokes it; this one needs no stub, because a permission bit provokes
+// it for real.
+func TestALeaseWeAreNotAllowedToOpenIsNotAHolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads anything")
+	}
+	s := store(t, time.Unix(1000, 0))
+	if _, err := s.Acquire("o/r", "alice", "a claim nobody else can read", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(s.path("o/r"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(s.path("o/r"), 0o600) })
+
+	_, err := s.read(s.path("o/r"))
+	if !errors.Is(err, ErrUnread) {
+		t.Fatalf("read of an unopenable lease = %v, want ErrUnread", err)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a file that is there was reported as absent: %v", err)
+	}
+	if _, cerr := s.Covering("o/r"); !errors.Is(cerr, ErrUnread) {
+		t.Errorf("Covering answered over a file it could not open: %v", cerr)
+	}
+	if _, aerr := s.Acquire("o/r", "bob", "", time.Hour); !errors.Is(aerr, ErrUnread) {
+		t.Errorf("bob took a resource held by a file nobody read: %v", aerr)
+	}
+	if _, serr := os.Stat(s.path("o/r")); serr != nil {
+		t.Errorf("alice's lease was removed under her: %v", serr)
 	}
 }

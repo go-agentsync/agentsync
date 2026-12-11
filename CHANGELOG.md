@@ -21,12 +21,24 @@
     leading schemes are stripped in one pass now; the same input returns in
     0.00 s. No privilege was needed for this — only a file in a directory
     everyone already writes to.
-  - **Both bounds are read-side.** A resource is capped at 512 bytes and a
-    lease file at 64 KiB, *on the way in as well as on the way out*: refusing
-    an absurd resource in `Acquire` proves nothing, because the file can be
-    written straight into the directory. A file that breaks either bound is
-    treated as what it already is elsewhere — not a holder — so it blocks
-    nobody and no gate decides on it.
+  - **Both bounds are read-side, and both are write-side too.** A resource is
+    capped at 512 bytes and a lease file at 64 KiB, *on the way in as well as on
+    the way out*: refusing an absurd resource in `Acquire` proves nothing,
+    because the file can be written straight into the directory. The note and
+    the keep reason are bounded on the way to disk for the mirror-image reason —
+    the first version of this change bounded the reader only, so `claim --note
+    "<70 KiB>"` wrote a lease the tool could no longer read back.
+  - ⛔ **A file this tool never read is not a file nobody holds.** The
+    distinction the rest of this work turns on: a *torn* record was read and is
+    not a lease, and since leases are linked into place whole it was never
+    written by us — it holds nothing, and every path treats it so. A file that
+    broke a bound is a different thing: nobody here has seen the bytes that
+    would say *alice holds this until 16:00*. `takeOver` refuses it instead of
+    deleting it, `Covering` reports it instead of answering over it, and the
+    `gitpush`/`ghmerge` gate **refuses** rather than waving everyone through —
+    it used to allow, with the only evidence on a stream nobody reads, which
+    made the gate switchable off by anyone with write access to the directory.
+    The refusal names the file; one `rm` ends it.
   - **A holder's name can no longer repaint the line that quotes it.** `Owner`,
     `Resource` and `Note` are text another session chose, printed into
     refusals, into `claims`, and into the notices the gate hands to **another

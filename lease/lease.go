@@ -45,10 +45,46 @@ import (
 // is under 60) and still leaves room for a remote URL with a user and a host.
 // 64 KiB is the file: a lease is a dozen short fields, so anything larger is
 // not a lease that got big, it is something else.
+// MaxNoteLen bounds the free text a holder attaches to its own lease.
+//
+// ⛔ IT EXISTS BECAUSE THE READ BOUND ALONE MADE A LIVE LEASE STEALABLE. The
+// first version of this change bounded the file on the way IN and on the way
+// out, and bounded only `resource` at the writing end -- so `agentsync claim
+// o/r --note "<70 KiB>"` wrote a 71,900-byte lease that the tool could no
+// longer read back. `takeOver` maps every read error that is not ErrNotExist
+// onto the zero Lease, which has expired, so the next session REMOVED a live
+// claim and took the resource, its holder never told (`recordTake` runs only
+// for a lease that had not expired). Measured, not inferred: see
+// TestANoteTooLongForTheFileIsRefused and TestAnOversizeLeaseIsNotTakeable.
+//
+// The lesson is the rule now: a bound on a reader is a bound on its writer
+// too, or the reader's refusal becomes somebody else's licence.
 const (
 	MaxResourceLen = 512
 	MaxLeaseFile   = 64 << 10
+	MaxNoteLen     = 4 << 10
 )
+
+// ErrOversize marks a lease file this package refuses by SIZE rather than by
+// shape. It is not the same answer as a torn file, and the difference decides
+// whether a resource changes hands: a half-written record is replaced, a record
+// that is merely too big is left alone and reported, because nothing in it was
+// read and "I could not read it" is not "nobody holds it".
+var ErrOversize = fmt.Errorf("%w: oversize", ErrUnread)
+
+// ErrUnread is the larger class ErrOversize belongs to: a lease file that
+// EXISTS and whose contents this package never saw. A torn record is not in it
+// -- a torn record was read, and what came back was not a lease -- and that
+// distinction is the whole decision. A file we read and did not understand is
+// replaced; a file we never read is left alone and reported, because the bytes
+// that would have said "alice holds this until 16:00" are exactly the bytes we
+// do not have.
+//
+// Two things land here: the size refusals above, and an I/O failure part way
+// through a file already opened. The second one used to be treated as torn,
+// and a test asserted that it was right to take the resource -- which is how
+// `the disk went away` and `nobody is here` became the same answer.
+var ErrUnread = errors.New("lease: unread")
 
 // Lease is what a holder writes down about itself, so a later reader can decide
 // whether to wait, take over, or go elsewhere.
@@ -412,10 +448,10 @@ func SameRepository(a, b string) bool {
 // skipped it and the O_EXCL path never saw it either -- the claim went through
 // against a live holder. Comparing the file is what makes an old lease and a
 // new one meet.
-func (s Store) overlapping(target, key, owner string, now time.Time) *Lease {
+func (s Store) overlapping(target, key, owner string, now time.Time) (*Lease, error) {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {
-		return nil // a directory that cannot be listed is not a conflict
+		return nil, nil // a directory that cannot be listed is not a conflict
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".lease") {
@@ -426,6 +462,13 @@ func (s Store) overlapping(target, key, owner string, now time.Time) *Lease {
 			continue
 		}
 		l, err := s.read(p)
+		if errors.Is(err, ErrUnread) {
+			// Same rule as takeOver: a file we declined to read is not a file
+			// nobody holds. Here it is an ENCLOSING spelling -- an unreadable
+			// `o.lease` while this call claims `o/r` -- and skipping it is how a
+			// session walks past an organisation-wide claim it never read.
+			return nil, fmt.Errorf("%w: it may enclose %s; remove it by hand once you know what wrote it", err, key)
+		}
 		if err != nil {
 			continue // a torn file is not a holder
 		}
@@ -434,10 +477,10 @@ func (s Store) overlapping(target, key, owner string, now time.Time) *Lease {
 		}
 		if overlaps(Normalize(l.Resource), key) {
 			held := l
-			return &held
+			return &held, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // overlaps reports whether two normalised keys are one claim: one encloses the
@@ -494,6 +537,12 @@ func (s Store) AcquireKeep(resource, owner, note, keep string, ttl time.Duration
 	if len(resource) > MaxResourceLen {
 		return Lease{}, fmt.Errorf("resource of %d bytes: no repository is named this, and every session reads every lease (limit %d)", len(resource), MaxResourceLen)
 	}
+	if len(note) > MaxNoteLen {
+		return Lease{}, fmt.Errorf("note of %d bytes (limit %d): every session reads this file, and one this tool cannot read back is taken for a dead lease", len(note), MaxNoteLen)
+	}
+	if len(keep) > MaxNoteLen {
+		return Lease{}, fmt.Errorf("keep reason of %d bytes (limit %d)", len(keep), MaxNoteLen)
+	}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return Lease{}, err
 	}
@@ -506,8 +555,15 @@ func (s Store) AcquireKeep(resource, owner, note, keep string, ttl time.Duration
 	if err != nil {
 		return Lease{}, err
 	}
+	if err := fitsOnDisk(body); err != nil {
+		return Lease{}, err
+	}
 	p := s.path(resource)
-	if held := s.overlapping(p, Normalize(resource), owner, now); held != nil {
+	held, err := s.overlapping(p, Normalize(resource), owner, now)
+	if err != nil {
+		return Lease{}, err
+	}
+	if held != nil {
 		return Lease{}, &Held{By: *held}
 	}
 	// ⛔ FIRST COME, FIRST SERVED (queue.go says why). Sessions waiting longer
@@ -610,9 +666,25 @@ var (
 	renameFile = os.Rename
 )
 
+// fitsOnDisk is the last gate before a lease becomes a file: whatever the
+// per-field bounds let through, the RECORD must still be one this package can
+// read back. The field bounds above are the useful error message; this one is
+// the invariant, and it is checked on every path that writes -- a renewal
+// marshals the same fields a claim did, but a field added later would otherwise
+// reach the disk unmeasured.
+func fitsOnDisk(body []byte) error {
+	if int64(len(body)) > MaxLeaseFile {
+		return fmt.Errorf("%w: a lease of %d bytes is one this tool could not read back (limit %d), and an unreadable lease is not a lease", ErrOversize, len(body), MaxLeaseFile)
+	}
+	return nil
+}
+
 func (s Store) write(p string, l Lease) (Lease, error) {
 	body, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
+		return Lease{}, err
+	}
+	if err := fitsOnDisk(body); err != nil {
 		return Lease{}, err
 	}
 	// Write-then-rename so a reader never sees a half-written lease.
@@ -639,11 +711,14 @@ func (s Store) read(p string) (Lease, error) {
 		return Lease{}, errors.New("lease: incomplete record")
 	}
 	if len(l.Resource) > MaxResourceLen {
-		// ⛔ Not "truncate and carry on": a resource this long names nothing,
-		// and the readers of this record are every other session. A torn or
-		// hostile file is already handled the same way everywhere above -- it
-		// is not a holder -- so this joins that path rather than inventing one.
-		return Lease{}, fmt.Errorf("lease: resource of %d bytes exceeds %d", len(l.Resource), MaxResourceLen)
+		// ⛔ Not "truncate and carry on": a resource this long names nothing, and
+		// the readers of this record are every other session.
+		//
+		// It is ErrOversize and NOT the torn-file error, which is the whole point:
+		// this record parsed. Something wrote a complete lease here, and the one
+		// thing we must not do with a complete lease we declined to use is hand
+		// its resource to the next caller. See ErrOversize.
+		return Lease{}, fmt.Errorf("%w: resource of %d bytes exceeds %d", ErrOversize, len(l.Resource), MaxResourceLen)
 	}
 	return l, nil
 }
@@ -662,15 +737,22 @@ var readAll = io.ReadAll
 func readAtMost(p string, limit int64) ([]byte, error) {
 	f, err := os.Open(p)
 	if err != nil {
-		return nil, err
+		// A file that is not there is not a file we failed to read: the caller
+		// tells those apart (takeOver retries the create on ErrNotExist), so the
+		// sentinel is added to every OTHER reason an open fails -- a permission
+		// bit, a vanished mount -- which leave a lease sitting there unread.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrUnread, err)
 	}
 	defer f.Close()
 	b, err := readAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, filepath.Base(p), err)
 	}
 	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("lease: %s is larger than %d bytes", filepath.Base(p), limit)
+		return nil, fmt.Errorf("%w: %s is larger than %d bytes", ErrOversize, filepath.Base(p), limit)
 	}
 	return b, nil
 }
@@ -723,11 +805,22 @@ func (s Store) Covering(resource string) ([]Lease, error) {
 			continue
 		}
 		l, err := s.read(filepath.Join(s.Dir, e.Name()))
-		if err != nil {
-			// Unlike List, which skips a torn file to show the rest, this cannot:
-			// the unreadable one may be the holder, and answering "nobody holds
-			// it" over it is a claim about a file nobody read.
+		if errors.Is(err, ErrUnread) {
+			// ⛔ A file nobody read may be the holder, and answering "nobody holds
+			// it" over it is a claim about bytes this tool never saw. The caller
+			// decides what to do with that -- the gate refuses rather than wave
+			// everyone through -- but it cannot decide what it is not told.
 			return nil, fmt.Errorf("lease %s is unreadable: %w", e.Name(), err)
+		}
+		if err != nil {
+			// A torn file is skipped here exactly as List skips it, and this used
+			// to be the one place in the package that called it a holder. Leases
+			// are linked into place whole (see createExclusive), so a file that
+			// parses as nothing was never one of ours and holds nothing. Once the
+			// gate stopped failing open, that lone inconsistency was enough for a
+			// single stray non-JSON file in the shared directory to refuse every
+			// publish on this machine.
+			continue
 		}
 		k := Normalize(l.Resource)
 		// dashNames in this direction only: a lease written as the clone

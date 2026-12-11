@@ -381,7 +381,11 @@ func (s Store) grantable(w Waiter, now time.Time) bool {
 	if cur, err := s.read(p); err == nil && cur.Owner != w.Owner && !cur.Takeable(now, s.Idle) {
 		return false
 	}
-	return s.overlapping(p, Normalize(w.Resource), w.Owner, now) == nil
+	// A file this tool declined to read is NOT a resource nobody holds, so it is
+	// not grantable either: overlapping reports that as an error, and granting
+	// over it is the same theft takeOver now refuses.
+	held, err := s.overlapping(p, Normalize(w.Resource), w.Owner, now)
+	return err == nil && held == nil
 }
 
 // otherQueues reads every queue file in the store except skip. A directory that

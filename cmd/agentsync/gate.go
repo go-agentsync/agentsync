@@ -335,8 +335,21 @@ func (g gateEnv) decide(repo string, errOut io.Writer) string {
 	}
 	ls, err := g.store.Covering(repo)
 	if err != nil {
-		fmt.Fprintf(errOut, "agentsync gate: %v; allowing (a refusal is not a verdict)\n", err)
-		return ""
+		// ⛔ THIS USED TO ALLOW, AND THAT MADE THE GATE SWITCHABLE OFF BY ANYONE.
+		// Covering fails the whole listing on a single unreadable file, so ONE
+		// file in the shared claims directory turned every publish on this
+		// machine into an allow -- every repository, every session -- and said so
+		// in a line nobody reads twice. "A refusal is not a verdict" is right
+		// about a gate that cannot run; it is exactly wrong about a gate that
+		// read the directory and found something it will not vouch for.
+		//
+		// So this one refusal is fail-CLOSED, and it is the only one here that
+		// is. It wedges this machine's publishes until the file is gone, which
+		// is a loud failure with a one-line remedy -- against a silent one that
+		// is indistinguishable from "nobody claimed anything".
+		return fmt.Sprintf("agentsync: the claims directory holds a lease this tool will not read: %v.\n"+
+			"Until it is gone, no session here can be told who holds what, so this gate refuses rather than wave everyone through.\n"+
+			"Look at %s, then remove the file it names.", err, g.store.Dir)
 	}
 	now := g.now()
 	var other, expired *lease.Lease
