@@ -117,8 +117,18 @@ func TestALeaseThatCannotBeReadIsNotAHolder(t *testing.T) {
 	readAll = func(io.Reader) ([]byte, error) { return nil, errors.New("the disk went away") }
 	defer func() { readAll = old }()
 
-	if _, err := s.read(s.path("o/r")); err == nil {
-		t.Error("a read that failed was reported as a lease")
+	// ⛔ "It returned AN error" is not the property. Drop the check on readAll's
+	// error and the empty buffer reaches json.Unmarshal, which also fails -- so
+	// an assertion on `err != nil` alone passes with the guard removed (mutsweep,
+	// lease.go:596, SURVIVED). What must hold is that the error SAYS the file
+	// could not be read: told "unexpected end of JSON input", the next session
+	// goes hunting a corrupted lease that is perfectly well formed.
+	_, err := s.read(s.path("o/r"))
+	if err == nil {
+		t.Fatal("a read that failed was reported as a lease")
+	}
+	if !strings.Contains(err.Error(), "the disk went away") {
+		t.Errorf("the read failure was reported as %q; it must name the failure, not the shape of what was not read", err)
 	}
 	// And the claim it would have blocked goes through, rather than the whole
 	// fleet stopping on one unreadable file.
@@ -140,6 +150,14 @@ func TestAHostileLeaseFileIsNotAHolder(t *testing.T) {
 		// does with it. A deeper path under `o/r` is inside the claim.
 		{"a resource no repository has", `{"resource":"o/r/` + strings.Repeat("x", MaxResourceLen) + `","owner":"mallory","expires":"2099-01-01T00:00:00Z"}`},
 		{"a file larger than any lease", `{"resource":"o/r","owner":"mallory","note":"` + strings.Repeat("x", MaxLeaseFile) + `","expires":"2099-01-01T00:00:00Z"}`},
+		// ⛔ The case above does not measure the size refusal: cut at the limit,
+		// its JSON is torn mid-string and the parser refuses it anyway, so the
+		// test passed with the bound removed (mutsweep, lease.go:599, SURVIVED).
+		// Padding with SPACES is what tells them apart -- JSON allows trailing
+		// whitespace, so a record that is valid in its first bytes and megabytes
+		// long on disk is accepted as a holder the moment the bound goes, and
+		// every reader of this directory pays for its size.
+		{"a valid record padded past the limit", `{"resource":"o/r","owner":"mallory","expires":"2099-01-01T00:00:00Z"}` + strings.Repeat(" ", MaxLeaseFile)},
 	} {
 		s := store(t, time.Unix(1000, 0))
 		if err := os.WriteFile(filepath.Join(s.Dir, "hostile.lease"), []byte(tc.body), 0o644); err != nil {
