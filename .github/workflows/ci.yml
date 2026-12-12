@@ -156,16 +156,28 @@ jobs:
           # one that teaches people to read past the warnings that can.
           #
           # ⛔ THAT REASONING IS MEASURED AGAIN AT EVERY BUMP, because the answer
-          # changes. It did NOT carry to v0.152.0 -> v0.156.0 (measured
-          # 2026-11-22: the two binaries, both built with -buildvcs=false, had
-          # different sha256 -- 6ac2645b... and e3658555... -- so the judge
-          # itself had changed, and what this step reported could change too).
+          # changes. It was recorded as NOT carrying to v0.152.0 -> v0.156.0
+          # (measured 2026-11-22: the two binaries, both built with
+          # -buildvcs=false, had different sha256 -- 6ac2645b... and
+          # e3658555...). That observation is kept for the record and NOT as a
+          # measurement: `go install mod@vX` stamps the module version into the
+          # binary, so two distinct tags differ in bytes whatever their source
+          # does, and a sha256 comparison cannot answer "did the judge change".
+          # Only the diff of the SOURCE closure below answers that.
           #
           # It DOES carry to the pin below. Measured 2026-12-13, v0.225.0 ->
-          # v0.226.0: `diff -r` over the three packages this command is built
-          # from -- cmd/vulngate and its only two in-module imports,
-          # internal/cli and internal/fleet -- prints NOTHING across the two
-          # module-cache trees. Same code, so this pin was taken for the note.
+          # v0.226.0: `diff -r` over the FOUR packages this command is built
+          # from prints NOTHING across the two module-cache trees. Same code,
+          # so this pin was taken for the note.
+          #
+          # ⛔ FOUR, and the closure is what `go list -deps ./cmd/vulngate`
+          # says, never the direct imports read off the file. This comment
+          # first said three -- cmd/vulngate, internal/cli, internal/fleet --
+          # because that is what cmd/vulngate imports by NAME; internal/fleet
+          # imports internal/ghtoken, which is reached, built, and was left
+          # out of the diff. It was diffed afterwards and is identical too, so
+          # the verdict held, by luck: an under-scoped diff can only ever
+          # report "same", whatever the package it did not open contains.
           #
           # ⛔ The sha256 of the two BINARIES is the wrong measure for THIS
           # bump and would have answered a different question: v0.226.0 requires
