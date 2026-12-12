@@ -1,7 +1,7 @@
 github.com/go-agentsync/agentscope v0.27.0 h1:rd78Bi+n+uKWNdGiocbZjQScrBHwlep4+tjpjfYfxg0=
 github.com/go-agentsync/agentscope v0.27.0/go.mod h1:TCyPQIDQN7I7C/BHnWSFRC2uXtRCj8SdG+XOLqPG5ho=
-github.com/go-gitsafe/gitsafe v0.91.0 h1:RoW6IZd1UHq3S2l+8sLmgxOOoq6EcMW8O8SL9+11/O0=
-github.com/go-gitsafe/gitsafe v0.91.0/go.mod h1:GhrOKcfu5fsfndIheQgikYz4gae7qHwn8TpbZvRFsew=
+github.com/go-gitsafe/gitsafe v0.92.0 h1:dS2UGtpRAgO5ygkP27LStb+OpzKzhGLFKj2bSLaRq8U=
+github.com/go-gitsafe/gitsafe v0.92.0/go.mod h1:S4AM7D2I4RdtmpMruCIcHSS3RyFmlALIaRy6Mi7RsZY=
 golang.org/x/mod v0.44.0 h1:hg0fDBZ88WVX4qybWUskhnZCKlW/QT+FsC6RL0a8DhQ=
 golang.org/x/mod v0.44.0/go.mod h1:xvLutBHi5/CniiRvjdOQFmiqkA+6W75eqB/YrRpUnVo=
 golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
