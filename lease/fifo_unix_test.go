@@ -1,4 +1,10 @@
-//go:build !windows
+// The platforms whose syscall package HAS Mkfifo, named positively rather than
+// as "!windows": that negative read as "every Unix", and solaris -- which this
+// repository's CI compiles -- has no syscall.Mkfifo, so a vet that was green on
+// darwin and windows said nothing about the configuration that broke. A
+// positive list also cannot rot the day a GOOS without the call is added.
+//
+//go:build aix || darwin || dragonfly || freebsd || linux || netbsd || openbsd
 
 package lease
 
