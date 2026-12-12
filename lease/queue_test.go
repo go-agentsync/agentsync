@@ -442,9 +442,13 @@ func TestAnExpiredHolderQueuesLikeAnyone(t *testing.T) {
 // their place. With a fixed temporary name, writers the lock failed to
 // separate renamed each other's file away and 24 of 24 Waits failed.
 func TestConcurrentWaitersAllKeepTheirPlace(t *testing.T) {
-	saved := lockStale
+	saved, savedWait := lockStale, lockWait
 	lockStale = 0 // every lock looks stale: the lock no longer separates them
-	t.Cleanup(func() { lockStale = saved })
+	// All 24 Waits must SUCCEED, so the budget is the generous side of waitFor:
+	// the suite-wide one second is 24 contending goroutines' worth of polling on
+	// an idle host and a false "a concurrent Wait failed" on a loaded one.
+	lockWait = 30 * time.Second
+	t.Cleanup(func() { lockStale, lockWait = saved, savedWait })
 	s := Store{Dir: t.TempDir()}
 	until := time.Now().Add(time.Hour)
 	var wg sync.WaitGroup

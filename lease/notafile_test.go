@@ -74,8 +74,20 @@ func TestAStatThatFailsLeavesTheLeaseUNREAD(t *testing.T) {
 		t.Fatal(err)
 	}
 	boom := errors.New("the filesystem declined to say")
+
+	// ⛔ The stub hands back a VALID-LOOKING FileInfo ALONGSIDE the error, and
+	// the pairing is the whole point. With nil, deleting the guard in readAtMost
+	// makes info.Mode() dereference nil, so the mutant dies of a PANIC -- which
+	// `mutsweep` counts as "caught" although no assertion in this test did the
+	// catching. Handed the real file's own FileInfo, the unguarded code reads
+	// IsRegular as true, sails on, returns the bytes and no error: the
+	// assertions below then fail on the VALUE, which is what holds the guard up.
+	regular, serr := os.Stat(s.path("o/r"))
+	if serr != nil {
+		t.Fatal(serr)
+	}
 	saved := statOpen
-	statOpen = func(*os.File) (os.FileInfo, error) { return nil, boom }
+	statOpen = func(*os.File) (os.FileInfo, error) { return regular, boom }
 	t.Cleanup(func() { statOpen = saved })
 
 	_, err := s.read(s.path("o/r"))
@@ -87,5 +99,40 @@ func TestAStatThatFailsLeavesTheLeaseUNREAD(t *testing.T) {
 	}
 	if _, aerr := s.Acquire("o/r", "bob", "", time.Hour); !errors.Is(aerr, ErrUnread) {
 		t.Errorf("bob took a resource whose lease was never identified: %v", aerr)
+	}
+}
+
+// TestAStagingFileWeDidNotGetPublishesNoLease holds the other half of the same
+// rule: when the staging file could not be created, NOTHING may be published.
+//
+// ⛔ A real filesystem fails os.CreateTemp readily enough (a missing directory),
+// and a test does provoke it that way -- but it returns a NIL file with the
+// error, so a sweep that deletes the guard kills the mutant with a nil
+// dereference and calls it caught. The stub here returns a file that is
+// perfectly usable ALONGSIDE the error, which is the shape that makes the
+// unguarded code finish its job: it would write the lease into a staging file
+// in some other directory and then link that into place, publishing a lease
+// from a staging step whose caller was told it had failed. That is a value this
+// test can see.
+func TestAStagingFileWeDidNotGetPublishesNoLease(t *testing.T) {
+	s := store(t, time.Unix(1000, 0))
+	boom := errors.New("no staging file today")
+	decoy := filepath.Join(t.TempDir(), "decoy.tmp")
+
+	saved := createTemp
+	createTemp = func(string, string) (*os.File, error) {
+		f, err := os.Create(decoy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, boom
+	}
+	t.Cleanup(func() { createTemp = saved })
+
+	if _, err := s.Acquire("o/r", "alice", "", time.Hour); !errors.Is(err, boom) {
+		t.Fatalf("Acquire with no staging file = %v; want %v", err, boom)
+	}
+	if _, err := os.Lstat(s.path("o/r")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a lease was published although its staging file was never obtained: Lstat = %v", err)
 	}
 }

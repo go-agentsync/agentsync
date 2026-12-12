@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // MaxResourceLen bounds the resource a lease may name, and MaxLeaseFile bounds
@@ -380,37 +381,85 @@ func dashedBare(dashed, bare string) bool {
 // unable to learn who holds what, so every rune a terminal would act on is
 // made visible instead, and the result is still recognisably the name. The
 // bound is on length, because an owner's name is not bounded anywhere else.
+//
+// ⛔ THE BOUND IS ON THE OUTPUT. It counted INPUT runes, and escaping EXPANDS:
+// `‮` is six bytes for one rune, so 200 runes of bidi overrides came out
+// at 1203 bytes, measured -- six times what the caller that reserved room for
+// "a bounded name" was told to expect. A reader bounded at the input is not
+// bounded at all, since the writer picks the expansion factor.
+//
+// Both bounds are kept, because they answer different questions. maxRunes is
+// what makes the result still READ as a name; maxBytes is what every caller
+// downstream can budget. They do not fight: a rune UTF-8 encodes in at most
+// four bytes, so 200 runes of any name a person would write always fit inside
+// 800 and only an escaped rune, which costs six, is ever cut by the byte rule.
+// The ceiling on the whole result is maxBytes plus the three bytes of "…".
 func Display(s string) string {
-	const max = 200
+	const maxRunes = 200
+	const maxBytes = 4 * maxRunes
 	var b strings.Builder
 	n := 0
 	for _, r := range s {
-		if n == max {
+		esc := escapeOf(r)
+		cost := len(esc)
+		if esc == "" {
+			cost = utf8.RuneLen(r)
+		}
+		if n == maxRunes || b.Len()+cost > maxBytes {
 			b.WriteString("…")
 			break
 		}
 		n++
-		switch {
-		case r == '\t':
-			b.WriteString("\\t")
-		case r == '\n':
-			b.WriteString("\\n")
-		case r == '\r':
-			b.WriteString("\\r")
-		case unicode.IsControl(r), isBidiOverride(r), r == unicode.ReplacementChar:
-			fmt.Fprintf(&b, "\\u%04x", r)
-		default:
+		if esc == "" {
 			b.WriteRune(r)
+		} else {
+			b.WriteString(esc)
 		}
 	}
 	return b.String()
 }
 
+// escapeOf is the visible spelling of a rune a terminal or a model would act
+// on, and "" for a rune that is safe written as itself.
+//
+// It exists so that Display can MEASURE what a rune costs before committing to
+// it: the length of the escape is the cost, and no table has to agree with the
+// writing code about what that length is.
+func escapeOf(r rune) string {
+	switch {
+	case r == '\t':
+		return `\t`
+	case r == '\n':
+		return `\n`
+	case r == '\r':
+		return `\r`
+	case unicode.IsControl(r), isBidiOverride(r), isLineSeparator(r), r == unicode.ReplacementChar:
+		return fmt.Sprintf(`\u%04x`, r)
+	}
+	return ""
+}
+
+// isLineSeparator reports the two runes that END A LINE without being control
+// characters to unicode.IsControl: they are category Zl and Zp, so every test
+// written against IsControl passes them straight through.
+//
+// ⛔ They forge a row of a listing exactly as "\n" does, and that is the whole
+// reason Display escapes "\n". The text Display produces is also read by
+// another session's MODEL, and a line break is where an injected instruction
+// starts looking like a line of its own.
+func isLineSeparator(r rune) bool {
+	return r == 0x2028 || r == 0x2029
+}
+
 // isBidiOverride reports the runes that reorder the text around them. They are
 // not control characters to unicode.IsControl, and they are how a name is made
 // to read as something else entirely.
+// U+061C (ARABIC LETTER MARK) is one of them and was missing: it is a bidi
+// control of the same family as U+200E and U+200F, it is invisible, and no test
+// written against unicode.IsControl sees it either.
 func isBidiOverride(r rune) bool {
-	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200f || r == 0x200e
+	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) ||
+		r == 0x200f || r == 0x200e || r == 0x061c
 }
 
 // SameRepository reports whether two NORMALISED keys name one repository under
@@ -668,9 +717,20 @@ func createExclusive(p string, body []byte) error {
 // empty only if no file was ever created, and os.Remove("") is a harmless
 // error the callers already ignore.
 func stageTemp(dir string, body []byte) (string, error) {
-	f, err := os.CreateTemp(dir, ".lease-*.tmp")
-	if err != nil {
+	f, err := createTemp(dir, ".lease-*.tmp")
+	// No file at all is a different answer from a file we were told we did not
+	// get, and the two have to be separated HERE: os.File's Write and Close are
+	// nil-safe (they return ErrInvalid), but Name is not -- it reads f.name --
+	// so a nil file reaching the lines below panics on the error path, which is
+	// how the refusal underneath came to be held up by a crash instead of a
+	// test. Nothing was created, so there is nothing to name and nothing to
+	// remove.
+	if f == nil {
 		return "", err
+	}
+	if err != nil {
+		f.Close()
+		return f.Name(), err
 	}
 	if err := tmpWrite(f, body); err != nil {
 		f.Close()
@@ -686,7 +746,20 @@ func stageTemp(dir string, body []byte) (string, error) {
 // (a short write, a failing close, a rename that loses to a permission change
 // after the temporary was written). They are variables so a test can make them
 // fail; in production they are the plain os calls.
+// ⛔ createTemp is a var for a DIFFERENT reason: a real filesystem does make it
+// fail (a missing or read-only directory), and a test does provoke it that way.
+// os.CreateTemp returns a NIL file with its error, and that used to be the only
+// thing holding the refusal below up: deleting it sent a nil file into
+// f.Name(), which is the one os.File method that is not nil-safe, so the suite
+// died of a crash. `mutsweep` scored that as "caught by PANIC" -- luck, not a
+// test, and the next change that hands stageTemp a usable file would have
+// turned it into a survivor in silence. The nil case is now answered on its own
+// line, so a stub that returns a valid-looking file ALONGSIDE the error makes
+// the unguarded code sail past and produce a WRONG ANSWER -- a lease published
+// from a staging file the caller was told it never got -- which a test does
+// assert (notafile_test.go).
 var (
+	createTemp = os.CreateTemp
 	tmpWrite   = func(f *os.File, b []byte) error { _, err := f.Write(b); return err }
 	tmpClose   = func(f *os.File) error { return f.Close() }
 	renameFile = os.Rename

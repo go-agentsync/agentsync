@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode"
 )
 
 // ⛔ A LEASE FILE IS UNTRUSTED INPUT. Any of the ~25 sessions sharing this
@@ -43,6 +42,60 @@ func TestNormalizeDoesNotGoQuadraticOnARepeatedScheme(t *testing.T) {
 	}
 }
 
+// ⛔ THE FIX MOVED 20,425 RESULTS, AND THIS IS WHICH ONES. A differential sweep
+// of 2,000,000 generated inputs against the pre-fix step found exactly five
+// classes of divergence, and in every one of the 20,425 the NEW result is EMPTY:
+// the change only MERGES degenerate keys, and no live `owner/repo`, URL or SSH
+// remote moves. That is the whole argument for the fix being safe, so the five
+// classes are asserted here rather than left in a review comment -- a divergence
+// nobody wrote down is a divergence the next change gets to reintroduce.
+//
+// The mechanism, once, for all five: `strings.Trim(s, "/")` eats the trailing
+// "//" of the last bare scheme, so the OLD one-strip-per-pass loop stalled on
+// the leftover "https:" and could never strip again, while the new inner loop
+// takes the whole chain in one pass and leaves nothing for Trim to keep.
+//
+// An empty key is not a key that encloses everything: covers() splits it to
+// [""], which matches no segment of any real name, so a lease filed under one
+// conflicts with nothing but another scheme-only spelling. That is asserted too,
+// because it is the only way this merge could have been dangerous.
+func TestAResourceThatIsNothingButSchemesHasNoName(t *testing.T) {
+	for _, in := range []string{
+		"ssh://https://",                 // 7574 of the sweep's divergences
+		"http://http://",                 // 5687
+		"git://ssh://",                   // 4366
+		"ssh://git://git://",             // 2793
+		"http://http://@github.com/.git", // 5: the @-rule's remainder is a bare forge host
+		"https://",                       // the one-scheme case the classes generalise
+		"",                               // and the empty string itself, same key
+	} {
+		if got := Normalize(in); got != "" {
+			t.Errorf("Normalize(%q) = %q; want \"\": a string that is nothing but schemes names no repository", in, got)
+		}
+	}
+
+	// The same chain in FRONT of a real name still yields that name: the merge is
+	// about strings with nothing after the schemes, and nothing else.
+	for _, tc := range []struct{ in, want string }{
+		{"https://https://github.com/o/r", "o/r"},
+		{"ssh://git://github.com/o/r.git", "o/r"},
+		{"git@github.com:o/r.git", "o/r"},
+	} {
+		if got := Normalize(tc.in); got != tc.want {
+			t.Errorf("Normalize(%q) = %q; want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// ⛔ And the empty key encloses NOTHING. Were covers() to treat it as a
+	// prefix, one session claiming "https://" would conflict with every resource
+	// on this machine and no claim would ever be granted again.
+	for _, other := range []string{"o/r", "o", "go-agentsync/agentsync", "a/b/c"} {
+		if covers("", other) {
+			t.Errorf("covers(\"\", %q) = true: an empty key would enclose every resource and wedge every claim", other)
+		}
+	}
+}
+
 // ⛔ The text in a lease is written by another session and read by a terminal
 // AND by another session's model. Every rune either of them acts on must come
 // out visible, and the name must still be recognisable afterwards.
@@ -68,11 +121,20 @@ func TestDisplayDisarmsWhatAnotherSessionWrote(t *testing.T) {
 	// twice turned back into the rune itself on the way to disk. So they are
 	// built from their code points, and what is checked is that NOTHING a
 	// terminal reorders or acts on survives Display.
-	for _, cp := range []rune{0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0x200e, 0x200f} {
+	// ⛔ The oracle is `escapeOf` itself, not a second copy of the rule: a test
+	// that asks `unicode.IsControl(r) || isBidiOverride(r)` is a THIRD list that
+	// has to be kept in step with the two in the code, and U+061C, U+2028 and
+	// U+2029 went unescaped for exactly that reason -- the test agreed with the
+	// code about a set that was short in both. What is asserted here is that
+	// Display's output holds no rune Display would itself have escaped.
+	for _, cp := range []rune{
+		0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069,
+		0x200e, 0x200f, 0x061c, 0x2028, 0x2029,
+	} {
 		in := "alice" + string(cp) + "ecila"
 		got := Display(in)
 		for _, r := range got {
-			if unicode.IsControl(r) || isBidiOverride(r) {
+			if escapeOf(r) != "" {
 				t.Errorf("U+%04X survived Display: %q", cp, got)
 			}
 		}
@@ -81,9 +143,47 @@ func TestDisplayDisarmsWhatAnotherSessionWrote(t *testing.T) {
 		}
 	}
 
-	// And it is bounded, because an owner's name is bounded nowhere else.
-	if got := Display(strings.Repeat("x", 10_000)); len([]rune(got)) > 201 {
-		t.Errorf("Display did not bound a 10,000-rune name: %d runes", len([]rune(got)))
+	// ⛔ THE BOUND IS MEASURED ON WHAT EXPANDS. This assertion used to be
+	// `Display(strings.Repeat("x", 10_000))` against a count of RUNES, and an
+	// "x" costs one byte and is never escaped: it passed for an input that
+	// cannot exercise the bound at all, whatever the bound was. An escaped rune
+	// costs six bytes, which is how 200 runes came out at 1203 -- so the input
+	// is the hostile one, and what is counted is BYTES.
+	//
+	// The ceiling is 4*200 for the body plus the three bytes of "…".
+	const ceiling = 4*200 + len("…")
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"a plain name", strings.Repeat("x", 10_000)},
+		{"a name of bidi overrides, six bytes each once escaped", strings.Repeat("‮", 10_000)},
+		{"a name of four-byte runes", strings.Repeat("😀", 10_000)},
+		{"a name of C0 controls", strings.Repeat("\x01", 10_000)},
+	} {
+		got := Display(tc.in)
+		if len(got) > ceiling {
+			t.Errorf("%s: Display bounded %d input runes to %d BYTES; want at most %d", tc.name, len([]rune(tc.in)), len(got), ceiling)
+		}
+		// ⛔ There is NO assertion on the output's rune count here, and leaving
+		// it out is the point: `‮` is six ASCII runes for one input rune,
+		// so 133 escaped runes come out as 798 runes and a "201 runes out"
+		// assertion fails on CORRECT output. Counting the wrong unit is the
+		// defect this whole block exists for -- it was written once more, here,
+		// before the test was run. maxRunes bounds what goes IN, maxBytes what
+		// comes OUT, and only the second is observable from a return value.
+		if !strings.HasSuffix(got, "…") {
+			t.Errorf("%s: Display(%d runes) = %q; want it to end in the ellipsis that says it was cut", tc.name, len([]rune(tc.in)), got)
+		}
+	}
+
+	// And a name of 200 runes is NOT cut, whatever alphabet it is written in:
+	// that is what the two bounds together promise, and a byte bound alone
+	// would have broken it for every name outside ASCII.
+	for _, name := range []string{strings.Repeat("x", 200), strings.Repeat("é", 200), strings.Repeat("漢", 200), strings.Repeat("😀", 200)} {
+		if got := Display(name); got != name {
+			t.Errorf("Display cut a legitimate 200-rune name (%d bytes): %d bytes out", len(name), len(got))
+		}
 	}
 }
 

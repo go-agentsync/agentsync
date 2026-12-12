@@ -48,6 +48,24 @@
     the bidi overrides that are invisible in a diff, and `short` — the one path
     every owner takes to a terminal — is where it is applied, so a new print
     site cannot forget it.
+  - ⛔ **And `Display`'s bound is on what comes OUT, not on what goes in.**
+    Found by an adversarial review of this branch. The cap counted 200 *input*
+    runes while escaping *expands*: `‮` is six bytes for one rune, so 200
+    runes of bidi overrides came out at **1203 bytes, measured** — six times
+    what a caller told to expect "a bounded name" can budget. A bound on the
+    reader is no bound at all when the writer picks the expansion factor, and
+    every one of these strings is written by another session. Both bounds are
+    kept, because they answer different questions: the rune cap keeps the
+    result readable as a name, the byte cap is what a caller downstream can
+    budget. They never fight — a rune costs at most four bytes unescaped, so
+    only an escaped rune is ever cut by the byte rule.
+  - **Three runes that forge a row were going through untouched.** U+2028 and
+    U+2029 end a line without being control characters to `unicode.IsControl`,
+    and U+061C is a bidi control of the same family as U+200E/U+200F. They
+    survived because the escape rule was spelled out twice — once in the
+    writer, once in the test's oracle — and both copies asked
+    `unicode.IsControl`. There is one `escapeOf` now, and the test asks *it*:
+    a rule with two copies is a rule that can be right in one of them.
 
 - **The clone directory is the same repository** (#23). `go-gitsafe/gitsafe` and
   `go-gitsafe-gitsafe` were two leases, and on 2026-11-22 they were held *at the
@@ -89,8 +107,50 @@
   reader will recognise the row, and that is about the text.
 - Not closed by this: a bare name whose owner is unknown to the store still
   stands as its own resource, because a name without a slash is a legitimate
-  worktree topic here and nothing in it says who the owner is. #23 stays open
-  for that half.
+  worktree topic here and nothing in it says who the owner is. That half
+  landed separately in #57, and #23 is closed.
+- **Two guards are held by an assertion now, not by a crash.** `mutsweep`
+  reported them *caught* — by a **panic**. `os.CreateTemp` returns a nil file
+  together with its error and a failing `os.Stat` has no `FileInfo` to return,
+  so deleting either guard crashed the code below it and the suite went red
+  without a single test saying what the guard was for. A panic red is luck:
+  the next change that adds a check between the guard and the crash turns the
+  mutant into a silent survivor. `os.CreateTemp` sits behind a seam, the stat
+  stub hands back a valid-looking `FileInfo` *alongside* its error, and the
+  tests now fail on a wrong **value** — a lease published although its staging
+  file was never obtained, a file judged regular on a stat that failed.
+  - The seam and the test were not enough, and the sweep said so: the staging
+    guard stayed *caught by PANIC*. A test that hands `stageTemp` a usable file
+    cannot stop another test that provokes a **real** `os.CreateTemp` failure
+    from sending a nil file into the lines below — and `Write` and `Close` are
+    nil-safe on `*os.File` while **`Name` is not**, so the error path died at
+    `f.Name()` and killed the whole binary before any assertion was read. "No
+    file at all" is now answered on its own line, above the refusal, and a file
+    obtained together with an error is closed and *named* so the caller's
+    `defer os.Remove` can reach it. Both guards are caught by an assertion:
+    `2 caught, 0 caught by PANIC`.
+- **The sweep that justified the `Normalize` fix is asserted, not quoted.**
+  2,000,000 generated inputs against the pre-fix step diverged 20,425 times in
+  exactly five classes, and in every one of them the new result is empty: the
+  change only *merges* degenerate keys — strings that are nothing but schemes —
+  and no live `owner/repo`, URL or SSH remote moves. The five classes and the
+  one way the merge could have been dangerous (an empty key enclosing every
+  resource, which `covers` does not do) are tests. A divergence nobody wrote
+  down is one the next change gets to reintroduce.
+- **A time budget has to be generous on the side where slowness gives the wrong
+  answer.** Four tests in `lease` went red on a machine under load — `want
+  removed=true`, three of them, three runs in a row — and the cause was one
+  budget serving two opposite expectations. `shortLocks` sets `lockWait` to
+  30 ms, which is right for a case that must TIME OUT: a lock that is really
+  held is held for as long as its holder lives, so a tight budget there costs
+  time and can never cost a verdict. The same tables also hold cases that must
+  ACQUIRE — a stale lock removed, a fallback taken — and for those 30 ms is an
+  assertion about the machine, not about the code. `waitFor(acquires bool)`
+  takes the budget from what the attempt is expected to do, 30 s on the
+  acquiring side; the generous side is free, because a successful acquire never
+  reaches the budget, so it is only ever paid by a genuine regression. Measured:
+  `go test -count=3 ./lease` fails three ways at a 1-minute load of 18 before,
+  and passes with zero failures at a load of 22 after.
 
 ## v0.13.1
 

@@ -194,11 +194,34 @@ func TestConcurrentTakeAndTouch(t *testing.T) {
 
 // ---- the refusals: every error branch answers, none is silently skipped ----
 
+// shortLocks is the budget for an assertion that the lock EXCLUDES: the wait is
+// spent in full, and a lock that is really held is held for as long as its
+// holder lives, so a tight budget can cost time but never a wrong verdict.
+// A test that asserts the opposite must call waitFor before each attempt.
 func shortLocks(t *testing.T) {
 	t.Helper()
 	ts, tt := lockStale, lockWait
 	lockStale, lockWait = time.Hour, 30*time.Millisecond
 	t.Cleanup(func() { lockStale, lockWait = ts, tt })
+}
+
+// waitFor sets the budget from what the attempt is expected to do, because the
+// two expectations want OPPOSITE budgets and several tests here hold both in one
+// table. An attempt that must ACQUIRE (a stale lock removed, a fallback taken)
+// goes wrong when the machine is slower than the budget: 30ms is then an
+// assertion about this machine, not about the code, and it reported
+// "want removed=true" on three tests in three consecutive runs of this suite at
+// a 1-minute load of 18 on a host shared by ~25 sessions. An attempt that must
+// TIME OUT is the shortLocks case above. The generous side is free: the budget
+// is never reached when the attempt succeeds, so it is only ever paid by a
+// genuine regression, which is worth 30 seconds to be told about.
+// Callers must already hold shortLocks' cleanup, which restores lockWait.
+func waitFor(acquires bool) {
+	if acquires {
+		lockWait = 30 * time.Second
+		return
+	}
+	lockWait = 30 * time.Millisecond
 }
 
 func TestLockExcludesTimesOutAndReclaimsDebris(t *testing.T) {
