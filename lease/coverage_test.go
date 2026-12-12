@@ -123,14 +123,16 @@ func TestWriteReportsEveryWayItCanFail(t *testing.T) {
 	if _, err := s.write(p, Lease{Resource: "o/r", Owner: "a", Expires: year10000}); err == nil {
 		t.Error("encoded a deadline in year 10000")
 	}
-	// The temporary's name is taken by a directory.
-	if err := os.Mkdir(p+".tmp", 0o755); err != nil {
+	// The staging file cannot be created at all. Asked of the DIRECTORY and
+	// not of a name derived from p: the staging name is CreateTemp's to pick,
+	// which is what stops another session from planting a symlink at it.
+	if err := os.RemoveAll(s.Dir); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.write(p, Lease{Resource: "o/r", Owner: "a"}); err == nil {
-		t.Error("wrote through a directory")
+		t.Error("staged a lease in a directory that is not there")
 	}
-	if err := os.Remove(p + ".tmp"); err != nil {
+	if err := os.Mkdir(s.Dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// The rename into place fails.

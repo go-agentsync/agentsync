@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -640,20 +641,45 @@ func (s Store) acquire(p string, body []byte, l Lease, owner string, now time.Ti
 // atomic and refuses an existing name, so the lease is whole from the instant
 // it is visible.
 func createExclusive(p string, body []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(p), ".lease-*.tmp")
+	tmp, err := stageTemp(filepath.Dir(p), body)
+	defer os.Remove(tmp)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
+	return os.Link(tmp, p)
+}
+
+// stageTemp writes body to a file of its own in dir and returns that file's
+// path, closed and complete. Both paths that publish a lease go through it, so
+// both get the same staging name -- one os.CreateTemp picked.
+//
+// ⛔ The staging name must NOT be derived from the destination. `write` used to
+// stage at p+".tmp" and os.WriteFile it, in a directory every session on this
+// machine may write. A session that creates that name first, as a SYMLINK, is
+// then handed two things it should never get: the lease's bytes land on
+// whatever the symlink points at (os.WriteFile opens O_WRONLY|O_CREATE|O_TRUNC
+// and follows it), and the rename that follows moves our file onto the lease
+// path -- so a renewal becomes "truncate a file of the victim's choosing". The
+// resource at stake is a lock, but the primitive was a write to an arbitrary
+// path with the victim's rights. CreateTemp opens O_EXCL on a name nobody can
+// predict: the file is ours, or there is no file.
+//
+// The returned path is valid to os.Remove even when the error is non-nil; it is
+// empty only if no file was ever created, and os.Remove("") is a harmless
+// error the callers already ignore.
+func stageTemp(dir string, body []byte) (string, error) {
+	f, err := os.CreateTemp(dir, ".lease-*.tmp")
+	if err != nil {
+		return "", err
+	}
 	if err := tmpWrite(f, body); err != nil {
 		f.Close()
-		return err
+		return f.Name(), err
 	}
 	if err := tmpClose(f); err != nil {
-		return err
+		return f.Name(), err
 	}
-	return os.Link(tmp, p)
+	return f.Name(), nil
 }
 
 // The three file operations a real filesystem cannot be made to fail portably
@@ -687,9 +713,12 @@ func (s Store) write(p string, l Lease) (Lease, error) {
 	if err := fitsOnDisk(body); err != nil {
 		return Lease{}, err
 	}
-	// Write-then-rename so a reader never sees a half-written lease.
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+	// Write-then-rename so a reader never sees a half-written lease, staged
+	// under a name of CreateTemp's choosing -- see stageTemp for why the
+	// obvious p+".tmp" was a hole.
+	tmp, err := stageTemp(filepath.Dir(p), body)
+	defer os.Remove(tmp)
+	if err != nil {
 		return Lease{}, err
 	}
 	if err := renameFile(tmp, p); err != nil {
@@ -734,8 +763,22 @@ func (s Store) read(p string) (Lease, error) {
 // are vars.
 var readAll = io.ReadAll
 
+// statOpen is (*os.File).Stat, as a var for the same reason readAll is one: a
+// stat of a descriptor we already hold open fails for no reason this package
+// can produce, and the branch below still has to be exercised.
+var statOpen = (*os.File).Stat
+
 func readAtMost(p string, limit int64) ([]byte, error) {
-	f, err := os.Open(p)
+	// ⛔ O_NONBLOCK, because the OPEN is the hazard, not the read. A .lease
+	// that is a FIFO -- or a symlink to one -- makes a plain os.Open block
+	// until somebody writes to the other end, and the sessions sharing this
+	// machine run this read from a gate hook on every tool call. One such file
+	// in the claims directory wedges the whole fleet, silently and without a
+	// refusal to point at: the opposite of the bounded, named refusal the rest
+	// of this file is built on. The flag is defined for every GOOS we build
+	// for (checked, not remembered: 2026-12-11); on Windows it is inert, and
+	// Windows has no mkfifo.
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		// A file that is not there is not a file we failed to read: the caller
 		// tells those apart (takeOver retries the create on ErrNotExist), so the
@@ -747,6 +790,26 @@ func readAtMost(p string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %w", ErrUnread, err)
 	}
 	defer f.Close()
+	// A lease reaches its name one of two ways, and both put a REGULAR file
+	// there: createExclusive links one, write renames one. So a FIFO, a
+	// device, a socket or a directory at a lease's name was never written by
+	// this tool -- which places it with the torn record and NOT with the
+	// unread one. The distinction is the whole point of ErrUnread: it means
+	// "there may be a live holder behind bytes nobody has seen", and there is
+	// no holder behind a pipe. Returning it here would hand any session a way
+	// to freeze every gate with one mkfifo; returning the torn-file error
+	// instead lets the claim path take the name over, which is exactly what it
+	// does to any other file this tool did not write.
+	//
+	// The question is asked of the DESCRIPTOR, not the path, so nothing can be
+	// swapped in between the check and the read.
+	info, err := statOpen(f)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, filepath.Base(p), err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("lease: %s is %s, not a regular file, so this tool never wrote it", filepath.Base(p), info.Mode().Type())
+	}
 	b, err := readAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, filepath.Base(p), err)

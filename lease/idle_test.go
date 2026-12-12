@@ -328,19 +328,21 @@ func TestFailuresToWriteOrRemoveAreReported(t *testing.T) {
 	if _, err := s.Acquire("o/r", "alice", "", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	// write goes through p+".tmp": a directory there makes it fail on every OS.
-	if err := os.Mkdir(s.path("o/r")+".tmp", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := s.Touch("o/r", "alice"); ok || err == nil {
+	// Both paths that publish a lease stage through tmpWrite, so failing it is
+	// the portable way to fail a write. This test used to put a directory at
+	// p+".tmp" instead -- which worked only because the staging name was
+	// derived from the lease's, the very property that let another session
+	// plant a symlink there (see stageTemp).
+	wboom := errors.New("short write")
+	oldWrite := tmpWrite
+	tmpWrite = func(*os.File, []byte) error { return wboom }
+	if ok, err := s.Touch("o/r", "alice"); ok || !errors.Is(err, wboom) {
 		t.Errorf("Touch with a failing write: %v %v", ok, err)
 	}
-	if _, err := s.Acquire("o/r", "alice", "again", time.Hour); err == nil {
-		t.Error("a renewal whose write failed must say so")
+	if _, err := s.Acquire("o/r", "alice", "again", time.Hour); !errors.Is(err, wboom) {
+		t.Errorf("a renewal whose write failed must say so: %v", err)
 	}
-	if err := os.Remove(s.path("o/r") + ".tmp"); err != nil {
-		t.Fatal(err)
-	}
+	tmpWrite = oldWrite
 
 	boom := errors.New("boom")
 	s.remove = func(string) error { return boom }
