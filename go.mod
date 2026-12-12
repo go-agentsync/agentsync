@@ -13,11 +13,11 @@ module github.com/go-agentsync/agentsync
 // gate judges, and it moves whenever a standard-library advisory is fixed.
 // Raising it is the remedy vulngate names ("upgrade rather than carry it"), and
 // the only one: an advisory with a released fix cannot be waived here.
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/go-agentsync/agentscope v0.27.0
-	github.com/go-gitsafe/gitsafe v0.91.0
+	github.com/go-gitsafe/gitsafe v0.92.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/sys v0.51.0
 )
