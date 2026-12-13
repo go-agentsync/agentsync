@@ -162,3 +162,52 @@ func TestAFifoAsTheIndexIsRefusedByFoldAndOrphans(t *testing.T) {
 		}
 	}
 }
+
+// A record that names the REAL index passes checkRecord, so the read of that
+// index is the next thing that can refuse: a FIFO there must come back as the
+// read's error, not hang and not be taken for "no line present".
+func TestMemVerifyReturnsTheReadErrorOfTheIndexARecordNames(t *testing.T) {
+	_, index := memEnv(t)
+	os.Remove(index)
+	if err := syscall.Mkfifo(index, 0o600); err != nil {
+		t.Skipf("no FIFOs here: %v", err)
+	}
+	if err := saveRecords([]record{{Name: "m", Line: "- [m](m.md): d", Index: index, Added: time.Now()}}); err != nil {
+		t.Fatal(err)
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- memVerify(nil) }()
+	select {
+	case err := <-errc:
+		if err == nil || !strings.Contains(err.Error(), "MEMORY.md") {
+			t.Fatalf("mem-verify did not return the read error naming the index: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("mem-verify never returned on a FIFO index")
+	}
+}
+
+// A hub that cannot be read stops mem-fold before it writes anything.
+func TestFoldRefusesAHubItCannotRead(t *testing.T) {
+	dir, index := memEnv(t)
+	body := "# Memory index\n\n## Lessons\n- [b](b.md): one\n- [c](c.md): two\n"
+	writeMem(t, dir, "MEMORY.md", body)
+	writeMem(t, dir, "b.md", "# b\n")
+	writeMem(t, dir, "c.md", "# c\n")
+	if err := syscall.Mkfifo(filepath.Join(dir, "hub.md"), 0o600); err != nil {
+		t.Skipf("no FIFOs here: %v", err)
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- memFold([]string{"--hub", "hub"}) }()
+	select {
+	case err := <-errc:
+		if err == nil || !strings.Contains(err.Error(), "hub.md") {
+			t.Fatalf("mem-fold did not refuse the unreadable hub by name: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("mem-fold never returned on a FIFO hub")
+	}
+	if got := indexText(t, index); got != body {
+		t.Errorf("the index changed although the hub could not be read:\n%s", got)
+	}
+}

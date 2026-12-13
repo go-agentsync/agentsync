@@ -1,9 +1,24 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
+
+// An encoding failure is returned by both the size check and the write.
+func TestAnEncodingFailureIsReturnedByTheSizeCheckAndTheWrite(t *testing.T) {
+	memEnv(t)
+	old := marshalRecords
+	t.Cleanup(func() { marshalRecords = old })
+	marshalRecords = func([]record) ([]byte, error) { return nil, errors.New("seam: cannot encode") }
+	if err := recordsFit([]record{{Name: "m"}}); err == nil || !strings.Contains(err.Error(), "seam: cannot encode") {
+		t.Errorf("recordsFit swallowed an encoding failure: %v", err)
+	}
+	if err := saveRecords([]record{{Name: "m"}}); err == nil || !strings.Contains(err.Error(), "seam: cannot encode") {
+		t.Errorf("saveRecords swallowed an encoding failure: %v", err)
+	}
+}
 
 // checkRecord holds two separate rules; each is asserted on its own, with the
 // other satisfied, so deleting either one fails an assertion.

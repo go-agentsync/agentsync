@@ -267,11 +267,16 @@ func loadRecords() ([]record, error) {
 	return rs, json.Unmarshal(b, &rs)
 }
 
+// marshalRecords is the one encoding of the record file, shared by the write and
+// by the size check that runs before it. A variable so a test can make it fail:
+// a []record of strings cannot, which left both error returns unreachable.
+var marshalRecords = func(rs []record) ([]byte, error) { return json.MarshalIndent(rs, "", "  ") }
+
 func saveRecords(rs []record) error {
 	if err := os.MkdirAll(filepath.Dir(recordPath()), 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(rs, "", "  ")
+	b, err := marshalRecords(rs)
 	if err != nil {
 		return err
 	}
@@ -482,7 +487,7 @@ func memAdd(args []string) error {
 // recordsFit refuses a record set the record file could not hold, with the same
 // encoding saveRecords writes, so the answer is the one WriteRecordFile gives.
 func recordsFit(rs []record) error {
-	b, err := json.MarshalIndent(rs, "", "  ")
+	b, err := marshalRecords(rs)
 	if err != nil {
 		return err
 	}
