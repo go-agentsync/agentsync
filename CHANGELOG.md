@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- ⛔ **Round 4 of the review of #70.**
+  - `mem-fold` and `orphans` read and write the index through
+    `lease.ReadIndexFile` / `WriteIndexFile`: a FIFO at `MEMORY.md` is refused
+    by name instead of blocking, and an unreadable file is an error, not "no
+    links" (which made every memory an orphan).
+  - `mem-verify` refuses a record whose index is not this directory's own, or
+    whose name `mem-add` would not accept, before it reads or writes anything.
+  - `mem-add` checks that the session's record file would still fit BEFORE it
+    writes the index line.
+  - `Takes` and `Messages` parse at most the newest 4096 / 1024 lines (older
+    ones are counted as dropped); a claim prints at most 20 messages, 400 bytes
+    each, 16 KiB in all. `takes.log` is created 0600 and `Takes` reads under its
+    lock.
+  - Index and record files are opened with `O_NOFOLLOW`, so a link swapped in
+    after the Lstat is refused by the open; wasip1 uses `O_NOFOLLOW`.
+  - The gate says "could not tell who holds" when the claims directory exists
+    but cannot be read.
+
 - ⛔ **A bound on a reader is a bound on its writer, and an unread answer is
   not an empty one.**
   - New exported API: `Store.Inventory` (the leases read and the files that

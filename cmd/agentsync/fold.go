@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/go-agentsync/agentsync/lease"
 )
 
 // readLimit is the reader's, not ours: the harness loads MEMORY.md up to about
@@ -47,7 +49,9 @@ func memFold(args []string) error {
 		return fmt.Errorf("hub %s: %w — a hub must already exist and say what it collects", hubFile, err)
 	}
 
-	before, err := os.ReadFile(*idx)
+	// lease.ReadIndexFile, never os.ReadFile: a FIFO at MEMORY.md blocked the read
+	// for ever, and a file of any size was held whole.
+	before, err := lease.ReadIndexFile(*idx)
 	if err != nil {
 		return err
 	}
@@ -63,7 +67,10 @@ func memFold(args []string) error {
 	if err != nil {
 		return err
 	}
-	was := reachableFrom(*idx, dir, all)
+	was, err := reachableFrom(*idx, dir, all)
+	if err != nil {
+		return err
+	}
 
 	newIndex := head + "\n" + heading + "\n\n" +
 		fmt.Sprintf("> Replié le %s dans [%s](%s) — un hub coûte UNE ligne pour\n",
@@ -71,7 +78,7 @@ func memFold(args []string) error {
 		"> des centaines de mémoires, et l'index les atteint en deux sauts. Le contrôle\n" +
 		"> est `agentsync orphans`, pas la taille.\n" + tail
 
-	oldHub, err := os.ReadFile(hubPath)
+	oldHub, err := lease.ReadIndexFile(hubPath)
 	if err != nil {
 		return err
 	}
@@ -99,18 +106,22 @@ func memFold(args []string) error {
 	// memories stopped being reachable, this refused, and both files went back.
 	// The argument that a post-condition is unreachable is exactly the argument
 	// for keeping it.
-	if err := os.WriteFile(hubPath, []byte(newHub), 0o644); err != nil {
+	if err := lease.WriteIndexFile(hubPath, []byte(newHub)); err != nil {
 		return err
 	}
 	restore := func() {
-		_ = os.WriteFile(hubPath, oldHub, 0o644)
-		_ = os.WriteFile(*idx, before, 0o644)
+		_ = lease.WriteIndexFile(hubPath, oldHub)
+		_ = lease.WriteIndexFile(*idx, before)
 	}
-	if err := withIndexLease(func() error { return os.WriteFile(*idx, []byte(newIndex), 0o644) }); err != nil {
+	if err := withIndexLease(func() error { return lease.WriteIndexFile(*idx, []byte(newIndex)) }); err != nil {
 		restore()
 		return err
 	}
-	now := reachableFrom(*idx, dir, all)
+	now, err := reachableFrom(*idx, dir, all)
+	if err != nil {
+		restore()
+		return err
+	}
 	lost := lostBy(was, now)
 	if len(lost) > 0 {
 		restore()
@@ -118,7 +129,10 @@ func memFold(args []string) error {
 			len(lost), strings.Join(lost, " "))
 	}
 
-	after, _ := os.ReadFile(*idx)
+	after, err := lease.ReadIndexFile(*idx)
+	if err != nil {
+		return err
+	}
 	fmt.Printf("moved %d rows from %q into %s\n", len(rows), heading, hubFile)
 	fmt.Printf("index %d → %d bytes, read limit %d: %s\n", len(before), len(after), readLimit,
 		map[bool]string{true: "under", false: "STILL OVER"}[len(after) <= readLimit])

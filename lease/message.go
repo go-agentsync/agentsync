@@ -84,7 +84,7 @@ func (s Store) tell(resource, from, text string, reserve int) (Message, error) {
 		return Message{}, fmt.Errorf("a resource or sender of more than %d bytes names nobody", MaxResourceLen)
 	}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
-		return Message{}, err
+		return Message{}, fmt.Errorf("mkdir of the store %s refused: %w", named(s.Dir), reason(err))
 	}
 
 	m := Message{Resource: Normalize(resource), From: from, Text: text, At: s.now()}
@@ -106,14 +106,14 @@ func (s Store) tell(resource, from, text string, reserve int) (Message, error) {
 	// for every reader, and only `forget` (which deletes the unread) recovers.
 	unlock, err := s.lock(s.messagesPath(resource))
 	if err != nil {
-		return Message{}, err
+		return Message{}, fmt.Errorf("the inbox %s cannot be locked: %w", named(s.messagesPath(resource)), reason(err))
 	}
 	defer unlock()
 	// O_NOFOLLOW: a symlink at the inbox's name made this append land in
 	// whatever it pointed at, outside the store.
 	f, err := os.OpenFile(s.messagesPath(resource), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock|openNoFollow, 0o600)
 	if err != nil {
-		return Message{}, err
+		return Message{}, fmt.Errorf("open of the inbox %s refused: %w", named(s.messagesPath(resource)), reason(err))
 	}
 	defer f.Close()
 	if err := inboxRoom(f, resource, len(body), reserve); err != nil {
@@ -205,11 +205,11 @@ func (s Store) Messages(resource string, maxAge time.Duration) (live []Message, 
 	}
 
 	now := s.now()
-	for _, raw := range splitLines(b) {
-		line := bytes.TrimSpace(raw)
-		if len(line) == 0 {
-			continue
-		}
+	// Only the newest maxMessageLines lines are parsed; older ones are counted as
+	// dropped, so the reader is told and nothing is lost in silence.
+	lines, older := tailLines(b, maxMessageLines)
+	dropped += older
+	for _, line := range lines {
 		// ⛔ A line without a "text" key is no message (Tell refuses an empty one)
 		// and is counted dropped WITHOUT being parsed: parsing allocates about 400
 		// bytes a line, so 1 MiB of `{}` lines cost 201,240,800 bytes and 699,192

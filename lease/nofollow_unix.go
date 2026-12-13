@@ -1,4 +1,4 @@
-//go:build darwin || linux || freebsd || netbsd || openbsd || dragonfly || solaris || illumos || aix
+//go:build darwin || linux || freebsd || netbsd || openbsd || dragonfly || solaris || illumos || aix || wasip1
 
 package lease
 

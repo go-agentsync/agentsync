@@ -34,6 +34,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-agentsync/agentscope/names"
 	"github.com/go-agentsync/agentsync/lease"
@@ -393,7 +394,7 @@ func memAdd(args []string) error {
 	// ⛔ The name is the file's stem; "x.md" is accepted and means "x". Passing
 	// the file name verbatim used to be recorded as "x.md" and match nothing.
 	name := strings.TrimSuffix(fs.Arg(0), ".md")
-	if name == "" || strings.ContainsAny(name, "/\\()") {
+	if !validMemoryName(name) {
 		return usageError{fmt.Errorf("%s: %q is not a memory name (the file's name beside the index, without .md)", usage, fs.Arg(0))}
 	}
 	var line string
@@ -420,12 +421,37 @@ func memAdd(args []string) error {
 	if err != nil {
 		return err
 	}
+	// The record this call will add, if the name is new -- and, built BEFORE the
+	// index is written, whether the record file would still hold it.
+	known := false
+	for _, r := range rs {
+		if r.Name == name {
+			known = true
+		}
+	}
+	var next []record
 	err = withIndexLease(func() error {
 		b, err := readIndex(*idx)
 		if err != nil {
 			return err
 		}
 		out, changed := insert(string(b), line, *section)
+		if !known {
+			// Remember where the line actually lives, so a later repair restores it
+			// there rather than at the bottom of the file.
+			sec := *section
+			if sec == "" {
+				sec = enclosingSection(out, line)
+			}
+			next = append(append([]record(nil), rs...), record{Name: name, Line: line, Section: sec, Index: *idx, Added: time.Now()})
+			// ⛔ THE RECORD IS CHECKED BEFORE THE INDEX IS WRITTEN. An oversized
+			// record used to be found by saveRecords AFTER the index line was on
+			// disk: the command failed and left the index changed with nothing
+			// recorded, so mem-verify could never repair it.
+			if err := recordsFit(next); err != nil {
+				return err
+			}
+		}
 		if changed {
 			if err := lease.WriteIndexFile(*idx, []byte(out)); err != nil {
 				return err
@@ -447,20 +473,23 @@ func memAdd(args []string) error {
 		return err
 	}
 
-	for _, r := range rs {
-		if r.Name == name {
-			return nil
-		}
+	if known {
+		return nil
 	}
-	// Remember where the line actually lives, so a later repair restores it
-	// there rather than at the bottom of the file.
-	sec := *section
-	if sec == "" {
-		if b, err := readIndex(*idx); err == nil {
-			sec = enclosingSection(string(b), line)
-		}
+	return saveRecords(next)
+}
+
+// recordsFit refuses a record set the record file could not hold, with the same
+// encoding saveRecords writes, so the answer is the one WriteRecordFile gives.
+func recordsFit(rs []record) error {
+	b, err := json.MarshalIndent(rs, "", "  ")
+	if err != nil {
+		return err
 	}
-	return saveRecords(append(rs, record{Name: name, Line: line, Section: sec, Index: *idx, Added: time.Now()}))
+	if len(b) > lease.MaxRecordFile {
+		return fmt.Errorf("%w: the session's records would be %d bytes, past the %d every reader accepts; the index was not changed", lease.ErrOversize, len(b), lease.MaxRecordFile)
+	}
+	return nil
 }
 
 // rowLinking returns the index row that links to name's memory file, or "" if
@@ -520,7 +549,10 @@ func reachedVia(r record, cache map[string]map[string]bool) bool {
 			// for every record, so this deliberately does not cache.
 			return false
 		}
-		got = reachableFrom(r.Index, dir, all)
+		var werr error
+		if got, werr = reachableFrom(r.Index, dir, all); werr != nil {
+			return false // unread, so not cached and not an answer, as above
+		}
 		cache[r.Index] = got
 	}
 	return got[r.Name+".md"]
@@ -539,6 +571,34 @@ func lineReached(r record, cache map[string]map[string]bool) bool {
 	return false
 }
 
+// validMemoryName is the rule for a memory's name, in mem-add and again when a
+// record is read back: the file's stem beside the index, without a separator or a
+// parenthesis.
+func validMemoryName(name string) bool {
+	return name != "" && !strings.ContainsAny(name, "/\\()")
+}
+
+// checkRecord refuses a record this session's mem-add could not have written.
+//
+// ⛔ THE RECORD FILE IS INPUT, NOT STATE WE OWN. It lives in a directory every
+// session writes, and mem-verify --repair WRITES to the path it names: a record
+// whose index was another .md file got a line of its choosing appended to it
+// (36 -> 75 bytes, measured). So before anything is read or written, the index
+// must be exactly the one this directory's mem-add uses, and the name one it
+// would accept.
+func checkRecord(r record, index string) error {
+	if filepath.Clean(r.Index) != filepath.Clean(index) {
+		return fmt.Errorf("a record names %s as its index, which is not this directory's memory index (%s): refusing to read or write it", displayPath(r.Index), displayPath(index))
+	}
+	if !validMemoryName(r.Name) {
+		return fmt.Errorf("a record names %q, which is not a memory name: refusing it", lease.Display(r.Name))
+	}
+	return nil
+}
+
+// displayPath is a path made safe to print: escaped and bounded.
+func displayPath(p string) string { return lease.Display(p) }
+
 func memVerify(args []string) error {
 	reach := map[string]map[string]bool{}
 	fs := newFlags("mem-verify")
@@ -556,6 +616,14 @@ func memVerify(args []string) error {
 	}
 	missing, changed, gone, hubbed := 0, 0, 0, 0
 	goneAt := map[int]bool{}
+	// Every record is checked BEFORE any is acted on, so a bad one cannot be
+	// reached after an earlier one has already written.
+	index := memoryIndex()
+	for _, r := range rs {
+		if err := checkRecord(r, index); err != nil {
+			return err
+		}
+	}
 	for i, r := range rs {
 		b, err := lease.ReadIndexFile(r.Index)
 		if err != nil {
@@ -984,23 +1052,61 @@ const messageWindow = 24 * time.Hour
 // showMessages prints what has been left about a resource, and says so when it
 // is hiding something.
 func showMessages(s lease.Store, resource string) {
+	writeMessages(os.Stdout, os.Stderr, s, resource)
+}
+
+// What one claim prints of an inbox, at most. A bound on what is READ is not a
+// bound on what is PRINTED: 130 messages of 127 bytes each, all inside the 1 MiB
+// inbox limit, printed 6,240,000 bytes on one claim, into a session's context.
+const (
+	maxShownMessages = 20        // the newest this many
+	maxShownText     = 400       // bytes of one message's text
+	maxShownBytes    = 16 * 1024 // bytes of text over all of them
+)
+
+// writeMessages is showMessages with its streams, so a test can count what is
+// printed. The newest messages are the ones shown; the count of the rest is said.
+func writeMessages(out, errOut io.Writer, s lease.Store, resource string) {
 	live, dropped, err := s.Messages(resource, messageWindow)
 	if err != nil {
 		// Not fatal: a claim that succeeded has succeeded, and saying nothing
 		// about an unreadable inbox is the only outcome worse than saying this.
-		fmt.Fprintf(os.Stderr, "         (its messages could not be read: %v)\n", err)
+		fmt.Fprintf(errOut, "         (its messages could not be read: %v)\n", err)
 		return
 	}
-	for _, m := range live {
-		fmt.Printf("         ← %s, %s: %s\n", short(m.From), m.At.Format("15:04:05"), oneLine(m.Text))
+	shown, budget := 0, maxShownBytes
+	// Walk newest first to decide what fits, then print oldest first.
+	first := len(live)
+	for first > 0 && shown < maxShownMessages && budget > 0 {
+		first--
+		shown++
+		budget -= min(len(live[first].Text), maxShownText)
+	}
+	hidden := first
+	for _, m := range live[first:] {
+		fmt.Fprintf(out, "         ← %s, %s: %s\n", short(m.From), m.At.Format("15:04:05"), clip(oneLine(m.Text), maxShownText))
+	}
+	if hidden > 0 {
+		fmt.Fprintf(out, "         (%d more message(s) not shown; agentsync messages %s for all)\n", hidden, resource)
 	}
 	if dropped > 0 {
-		fmt.Printf("         (%d older or unreadable message(s) not shown; agentsync messages %s --max-age 0 for all)\n",
+		fmt.Fprintf(out, "         (%d older or unreadable message(s) not shown; agentsync messages %s --max-age 0 for all)\n",
 			dropped, resource)
 	}
 	if len(live) > 0 {
-		fmt.Printf("         (agentsync forget %s once you have acted on them)\n", resource)
+		fmt.Fprintf(out, "         (agentsync forget %s once you have acted on them)\n", resource)
 	}
+}
+
+// clip shortens s to at most n bytes, on a rune boundary, and says it did.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }
 
 // oneLine keeps a multi-line message from breaking the column this prints in,

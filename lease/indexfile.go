@@ -7,6 +7,10 @@ import (
 	"strings"
 )
 
+// lstat is os.Lstat as a seam: a test swaps the path for a link between this
+// check and the open that follows it.
+var lstat = os.Lstat
+
 // refuseNotRegular refuses, by name, a path that is anything but a regular
 // file: a FIFO, a device, a directory, or a symbolic link (whose target this
 // tool did not choose). A path that is not there is left to the caller.
@@ -17,7 +21,7 @@ func refuseNotRegular(p string) error {
 
 // regularInfo is the Lstat of a path that must be a regular file.
 func regularInfo(p string) (os.FileInfo, error) {
-	fi, err := os.Lstat(p)
+	fi, err := lstat(p)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +46,7 @@ func ReadIndexFile(p string) ([]byte, error) {
 	if err := refuseNotRegular(p); err != nil {
 		return nil, err
 	}
-	return readAtMost(p, MaxRecordFile)
+	return readAtMostWith(p, MaxRecordFile, openNoFollow)
 }
 
 // WriteIndexFile replaces an index that already exists, whole or not at all.

@@ -447,8 +447,16 @@ func (s Store) grantable(w Waiter, now time.Time) bool {
 // for tool, and the next claim was granted over them. A torn file is still no
 // line (it was READ, and held no queue); a refused one stops the claim, by name.
 func (s Store) otherQueues(skip string) (map[string][]Waiter, error) {
-	out, _, refused, _ := s.scanQueues(skip, 0)
-	return out, refused
+	out, _, refused, derr := s.scanQueues(skip, 0)
+	if refused != nil {
+		return out, refused
+	}
+	// ⛔ A directory that could not be LISTED is not "no queues": a waiter in it
+	// would be invisible. A directory that is not there at all is no queues.
+	if derr != nil && !errors.Is(derr, os.ErrNotExist) {
+		return out, fmt.Errorf("%w: the store %s cannot be listed: %w", ErrUnread, named(s.Dir), reason(derr))
+	}
+	return out, nil
 }
 
 // scanQueues reads every queue file except skip. It returns the directory read

@@ -1,8 +1,8 @@
-//go:build !(darwin || linux || freebsd || netbsd || openbsd || dragonfly || solaris || illumos || aix)
+//go:build !(darwin || linux || freebsd || netbsd || openbsd || dragonfly || solaris || illumos || aix || wasip1)
 
 package lease
 
-// openNoFollow is ABSENT here: windows, js/wasm and wasip1 have no O_NOFOLLOW in
+// openNoFollow is ABSENT here: windows, js/wasm and plan9 have no O_NOFOLLOW in
 // their syscall package, and os.OpenFile on Windows FOLLOWS a symbolic link or a
 // junction at the final name. So on these ports nothing stops a link planted at
 // the inbox, takes.log or a lock sidecar from being written through. What covers

@@ -457,7 +457,7 @@ func (s Store) appendTake(prev Lease, to string, now time.Time) error {
 			return fmt.Errorf("the log %s is full and could not be moved aside: %w", named(s.takesPath()), reason(err))
 		}
 	}
-	f, err := os.OpenFile(s.takesPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock|openNoFollow, 0o644)
+	f, err := os.OpenFile(s.takesPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock|openNoFollow, 0o600)
 	if err != nil {
 		return fmt.Errorf("the record cannot be written to %s: %w", named(s.takesPath()), reason(err))
 	}
@@ -478,6 +478,17 @@ func (s Store) appendTake(prev Lease, to string, now time.Time) error {
 // The log rotated aside (takes.log.1) is read first, so a record is not hidden by
 // the rotation that moved it; only the last TWO logs exist.
 func (s Store) Takes() ([]Take, error) {
+	// Under the log's lock when the store exists (the lock makes a sidecar, so a
+	// missing directory is no takes, not something to create): a rotation between
+	// the two reads moved takes.log to takes.log.1 after .1 had been read, and one
+	// read then lacked a whole log.
+	if fi, serr := os.Stat(s.Dir); serr == nil && fi.IsDir() {
+		unlock, err := s.lock(s.takesPath())
+		defer unlock()
+		if err != nil {
+			return nil, fmt.Errorf("the take log %s cannot be read: %w", named(s.takesPath()), reason(err))
+		}
+	}
 	var out []Take
 	for _, p := range []string{s.takesPath() + ".1", s.takesPath()} {
 		b, err := readTail(p, maxTakesRead)
@@ -487,12 +498,18 @@ func (s Store) Takes() ([]Take, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, line := range splitLines(b) {
+		// At most maxTakeLines lines of each log are parsed, the newest: `{}`
+		// lines unmarshal fine, so a log of them cost 699,357 allocations a read.
+		lines, _ := tailLines(b, maxTakeLines)
+		for _, line := range lines {
 			var t Take
 			if json.Unmarshal(line, &t) == nil {
 				out = append(out, t)
 			}
 		}
+	}
+	if len(out) > maxTakeLines {
+		out = out[len(out)-maxTakeLines:]
 	}
 	return out, nil
 }

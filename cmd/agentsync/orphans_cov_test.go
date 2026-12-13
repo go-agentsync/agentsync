@@ -7,8 +7,8 @@ import (
 )
 
 func TestLinksInAnUnreadableFileIsNothing(t *testing.T) {
-	if got := linksIn(filepath.Join(t.TempDir(), "absent.md")); got != nil {
-		t.Errorf("got %v, want nil", got)
+	if got, err := linksIn(filepath.Join(t.TempDir(), "absent.md")); got != nil || err != nil {
+		t.Errorf("got %v, %v, want nil, nil", got, err)
 	}
 }
 

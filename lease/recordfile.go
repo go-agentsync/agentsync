@@ -23,7 +23,7 @@ func ReadRecordFile(p string) ([]byte, error) {
 	if err := refuseNotRegular(p); err != nil {
 		return nil, err
 	}
-	return readAtMost(p, MaxRecordFile)
+	return readAtMostWith(p, MaxRecordFile, openNoFollow)
 }
 
 // WriteRecordFile replaces the file at p with b, whole or not at all: the bytes

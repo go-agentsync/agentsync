@@ -898,6 +898,13 @@ func ReadMessageFile(p string) ([]byte, error) {
 }
 
 func readAtMost(p string, limit int64) ([]byte, error) {
+	return readAtMostWith(p, limit, 0)
+}
+
+// readAtMostWith is readAtMost with extra open flags. Index and record files pass
+// openNoFollow: the Lstat before the read is a message, not a guard, and a link
+// swapped in between that Lstat and this open is refused by the open itself.
+func readAtMostWith(p string, limit int64, extra int) ([]byte, error) {
 	// ⛔ O_NONBLOCK, because the OPEN is the hazard, not the read. A .lease
 	// that is a FIFO -- or a symlink to one -- makes a plain os.Open block
 	// until somebody writes to the other end, and the sessions sharing this
@@ -908,7 +915,7 @@ func readAtMost(p string, limit int64) ([]byte, error) {
 	// and wasip1/wasm define no O_NONBLOCK and this line said otherwise until
 	// a cross-build refuted it (2026-12-13); on Windows it is inert, and
 	// Windows has no mkfifo.
-	f, err := os.OpenFile(p, os.O_RDONLY|openNonBlock, 0)
+	f, err := os.OpenFile(p, os.O_RDONLY|openNonBlock|extra, 0)
 	if err != nil {
 		// A file that is not there is not a file we failed to read: the caller
 		// tells those apart (takeOver retries the create on ErrNotExist), so the
