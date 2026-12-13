@@ -15,7 +15,7 @@
   ours.** Three findings from an adversarial security review of v0.14.0, all
   with the same shape: the shared claims directory is written by every session
   on this machine, and the *cost* of what one session writes there is paid by
-  everybody else's next claim.
+  everybody else's next claim. (#64)
   - **A repeated scheme made `Normalize` quadratic — reproduced here, not
     inferred.** `strings.Repeat("https://", n) + "o/r"` stripped one prefix per
     pass of the fixpoint loop while each pass copied the whole string: 128 KiB
@@ -198,9 +198,11 @@
   `(unresolved)` and is never guessed. `claims` prints a `WARNING` under a lease
   whose holder has renewed more than K times in a row (`--renewals K`, default
   3) while another session waits; the count is stored in the lease. Nothing is
-  revoked. Resolving that holder name is what brings this module its second
-  external dependency, `github.com/go-agentsync/agentscope` v0.17.0; the same
-  release that adds the hint adds the module it reads the name from. (#59)
+  revoked. Resolving that holder name is what brings this module its fourth
+  module requirement, and its second dependency outside `golang.org/x`:
+  `github.com/go-agentsync/agentscope` v0.17.0 (`git show v0.16.0:go.mod`
+  already required `gitsafe`, `x/mod` and `x/sys`). The same release that adds
+  the hint adds the module it reads the name from. (#59)
 
 ## v0.16.0 - 2026-11-28
 
@@ -240,11 +242,11 @@
   subagent's wait once the parent transcript had been quiet for the grace
   period, because the subagent writes to `<session>/subagents/agent-*.jsonl`,
   which `sessionGone` never read. The newest mtime of the main transcript and
-  the subagent transcripts (at most 1000 stats) now counts.
+  the subagent transcripts (at most 1000 stats) now counts. (#52)
 
 ## v0.14.0 - 2026-11-27
 
-- **The clone directory is the same repository** (#23). `go-gitsafe/gitsafe` and
+- **The clone directory is the same repository** (#23, #51). `go-gitsafe/gitsafe` and
   `go-gitsafe-gitsafe` were two leases, and on 2026-11-22 they were held *at the
   same time, by two different sessions*, each believing it had coordinated — a
   third reading `claims` saw two unrelated rows, and a subagent waiting for one
@@ -287,7 +289,7 @@
   worktree topic here and nothing in it says who the owner is. That half
   landed separately in #57, released in **v0.15.1** — the third release after
   this one (v0.14.1, v0.15.0, v0.15.1), so a reader of this entry alone does not
-  have that half. #23 was closed on 2026-11-29, two days after this tag and
+  have that half. #23 was closed on 2026-11-29, 1 day 20 h after this tag and
   almost seventeen hours after #57 merged, by hand rather than by a commit: the
   close event carries no commit, and 392a143 appears on the issue only as a
   reference. So the work is #57's, not this release's — but nothing automatic
@@ -387,7 +389,7 @@ where it is: a tag is never moved or reused.
 
 - Dependencies taken to the versions that exist: `gitsafe v0.58.1 → v0.59.0`
   (released 2026-11-22 15:01) and the CI lane's `vulngate v0.152.0 → v0.156.0`
-  (16:01). `#24` had just brought them to v0.58.1 and v0.152.0 after sitting
+  (16:01). #24 had just brought them to v0.58.1 and v0.152.0 after sitting
   open for 17 days, and both were already behind on the day it merged — in the
   repository whose own job is judging, reading `gitsafe` to do it. ⛔ Measured,
   not assumed: the two `vulngate` binaries are **not** byte-identical, so unlike
@@ -400,7 +402,7 @@ where it is: a tag is never moved or reused.
 ## v0.12.0 - 2026-11-22
 
 - **Every block of `cmd/agentsync` and `lease` is entered by a test, and CI
-  refuses a change that leaves one out** (#43). Measured before: 80.1% of the
+  refuses a change that leaves one out** (#43, #47). Measured before: 80.1% of the
   command's statements, 84.6% of both packages, 174 blocks no test entered.
   After: 0. The gate counts blocks (`covblocks --max 0`), not a percentage,
   because `go tool cover -func` rounds and a gate written against it passes at
@@ -448,6 +450,12 @@ where it is: a tag is never moved or reused.
   This is the cause, not a second symptom — the session that lost two handovers
   was doing exactly what the notice said. A test takes the command out of the
   notice and hands it to `tell`, so the two sides cannot drift apart again.
+- Dependencies taken to `gitsafe v0.58.1` (`go.mod`) and the CI lane's
+  `vulngate v0.152.0` (`89a37a2`, #24, open 17 days). This is the bump v0.12.1
+  below corrects the same day: the versions were already behind when it merged.
+  It is recorded here rather than only there, because `v0.11.1..v0.12.0` holds
+  it and a reader deciding what v0.12.0 changed must not have to read the next
+  section to find out that it moved the judge.
 
 ## v0.11.1 - 2026-11-22
 
@@ -455,7 +463,7 @@ where it is: a tag is never moved or reused.
   `--help`, a leading `help`, `--version` and `--dry-run` need no claim at all.
   Measured 2026-11-22, `ghrelease --help` was refused in a clone of a repository
   nobody held — and reading a program's flags is what one does before deciding
-  whether to claim anything. (#30)
+  whether to claim anything. (#30, #39)
 - The predicate both gates now share is stricter than the one `gate --post`
   shipped with, because calling it from the pre-tool gate removed its safe
   direction: a bare `help` counts only as the first argument (`--title help` is a
@@ -465,23 +473,28 @@ where it is: a tag is never moved or reused.
   published anything: `-h`, `--help`, `help` and `--version` join `--dry-run`.
   Measured 2026-11-22, a plain `ghrelease -h` released a lease on a repository
   whose work was unfinished; help exits 0 and writes no release, so the exit
-  status could never have told them apart.
+  status could never have told them apart. (#38)
 - The claim that Claude Code runs PostToolUse only for a command that succeeded
   is removed from the code comment and the README, because it is false: a `Bash`
   call running a program that exits non-zero is a tool call that worked. A
   `ghmerge` refused with a 403 released the lease on a merge that never happened.
+- Three editor scratch files are untracked and the next one is refused by a test
+  (`.gitignore`, `cmd/agentsync/repohygiene_test.go`, `1fbf447`, #37). One of
+  them, `lease/.idle.go.atomicwrite-526108506`, was a **219-line stale copy of
+  `lease/idle.go`** that v0.11.0 shipped — a reader of that tag's tree finds two
+  spellings of the same file and nothing saying which one builds.
 
 ## v0.11.0 - 2026-11-22
 
 - A succeeded `ghmerge`/`ghrelease` releases the holder's lease on that repository
   (`agentsync gate --post`, a PostToolUse hook), unless it was claimed with
-  `--keep-lease "<why>"`; the reason is stored and shown in `claims`. (#33)
+  `--keep-lease "<why>"`; the reason is stored and shown in `claims`. (#33, #34)
 - A lease idle for 15 minutes (`AGENTSYNC_IDLE`, `0` disables) may be taken by
   another session; `claims` shows `idle N`, the take is logged in `takes.log` and
   the previous holder is left a message. A gated command the holder is allowed to
-  run counts as activity. (#33)
+  run counts as activity. (#33, #34)
 - `claim --wait` is dropped when its session's transcript has been silent for
-  12 minutes (`AGENTSYNC_WAIT_GRACE`). (#33)
+  12 minutes (`AGENTSYNC_WAIT_GRACE`). (#33, #34)
 - Take, renew, touch and release of one lease are serialised by a per-lease lock,
   so a holder renewing cannot lose its lease to a taker reading the old one.
 
@@ -504,9 +517,15 @@ where it is: a tag is never moved or reused.
   linking it: reachability is the `orphans` walk. A legacy record whose line has
   no link is reported `MISSING` and not re-inserted. (#27, #31)
 - All three bullets above are one change: `v0.8.0..v0.9.0` holds a single commit,
-  `d048e86` (#31), which closed issue #27. The entry cited only the issue, which
-  is the number the rest of this file does not use — elsewhere a parenthesis is
-  the pull request.
+  `d048e86` (#31), which closed issue #27. The entry cited only the issue, and
+  both halves are cited together here because a reader who follows `(#27)` alone
+  reaches a statement of intent with no diff under it. ⛔ There was no convention
+  in this file to appeal to. Six other sections cite an issue (#23, #30, #33,
+  #42, #43, #55 — each one `/issues/N`, read back through the API); two of them
+  (#42, #55) already stood beside the pull request that carried it, four did not,
+  and the same release that writes this sentence puts the missing half in: #23 →
+  #51, #30 → #39, #33 → #34, #43 → #47 (each one `/pull/N`, read the same way).
+  Where both numbers are known, both are cited.
 
 ## v0.8.0 - 2026-11-12
 
