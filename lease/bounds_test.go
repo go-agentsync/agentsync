@@ -206,8 +206,13 @@ func TestAnOversizeOrDirectoryQueueIsRefusedWithoutBeingRead(t *testing.T) {
 	}
 	// Whatever limit the caller asked for, including none.
 	for _, limit := range []int64{0, -1, maxQueueFile, 1 << 40} {
-		if _, err := s.readQueueStrict(qp, limit); !errors.Is(err, ErrOversize) || errors.Is(err, errCorruptQueue) {
+		_, err := s.readQueueStrict(qp, limit)
+		if !errors.Is(err, ErrOversize) || errors.Is(err, errCorruptQueue) {
 			t.Errorf("limit %d: an oversize queue was read: %v", limit, err)
+		}
+		// The refusal names the file and says what to do, not only that it is big.
+		if err == nil || !strings.Contains(err.Error(), "remove it by hand") || !strings.Contains(err.Error(), "o_r.queue") {
+			t.Errorf("limit %d: the refusal does not name the file or the remedy: %v", limit, err)
 		}
 	}
 	// And the lenient reader the claim path uses does NOT count it as no line:

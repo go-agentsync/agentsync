@@ -312,8 +312,12 @@ func TestARecordFileIsBoundedOnBothSidesAndNeverWrittenThroughALink(t *testing.T
 		}
 		t.Errorf("%d entries, want 3: a temporary was left behind", len(ents))
 	}
-	if err := WriteRecordFile(filepath.Join(dir, "nodir", "x.json"), []byte("[]")); err == nil {
-		t.Error("a record was written into a directory that does not exist")
+	// The error is the staging failure, which names the directory -- not the
+	// rename of an empty name that would follow it if the failure were ignored.
+	err := WriteRecordFile(filepath.Join(dir, "nodir", "x.json"), []byte("[]"))
+	var le *os.LinkError
+	if err == nil || !strings.Contains(err.Error(), "nodir") || errors.As(err, &le) {
+		t.Errorf("a record into a directory that does not exist: %v (a rename was attempted: %v)", err, errors.As(err, &le))
 	}
 }
 
