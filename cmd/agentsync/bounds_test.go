@@ -164,6 +164,10 @@ func TestForgetClearsAnInboxNoReaderAccepts(t *testing.T) {
 	if _, err := os.Stat(mp); err == nil {
 		t.Errorf("the oversize inbox is still on disk after forget: %q", out)
 	}
+	// What it SAYS: it must not claim a count it never had.
+	if !strings.Contains(out, "could not be counted") || strings.Contains(out, "0 message(s)") {
+		t.Errorf("forget reported a count for an inbox it could not read: %q", out)
+	}
 }
 
 func TestAnUnreadableLeaseOfThisSessionIsSaidNotSilenced(t *testing.T) {

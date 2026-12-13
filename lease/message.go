@@ -91,15 +91,8 @@ func (s Store) Tell(resource, from, text string) (Message, error) {
 		return Message{}, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
+	if err := inboxRoom(f, resource, len(body)); err != nil {
 		return Message{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return Message{}, fmt.Errorf("lease: the inbox for %s is %s, not a regular file", Display(resource), info.Mode().Type())
-	}
-	if info.Size()+int64(len(body))+1 > maxMessagesFile {
-		return Message{}, fmt.Errorf("the inbox for %s holds %d bytes of the %d every reader accepts: the holder has not cleared it (agentsync forget %s)", Display(resource), info.Size(), maxMessagesFile, Display(resource))
 	}
 	if err := appendLine(f, append(body, '\n')); err != nil {
 		return Message{}, err
@@ -108,6 +101,22 @@ func (s Store) Tell(resource, from, text string) (Message, error) {
 	// gone nowhere if the file is on something that lies, and this is the last
 	// moment anybody could notice.
 	return m, f.Sync()
+}
+
+// inboxRoom says whether n more bytes (and a newline) may be appended to the
+// open inbox f: it must be a regular file and stay within maxMessagesFile.
+func inboxRoom(f *os.File, resource string, n int) error {
+	info, err := statOpen(f)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("lease: the inbox for %s is %s, not a regular file", Display(resource), info.Mode().Type())
+	}
+	if info.Size()+int64(n)+1 > maxMessagesFile {
+		return fmt.Errorf("the inbox for %s holds %d bytes of the %d every reader accepts: the holder has not cleared it (agentsync forget %s)", Display(resource), info.Size(), maxMessagesFile, Display(resource))
+	}
+	return nil
 }
 
 // maxMessagesFile bounds one resource's inbox, for the reader and -- through

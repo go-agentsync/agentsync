@@ -418,7 +418,13 @@ func readTail(p string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
+	return tailOf(f, p, limit)
+}
+
+// tailOf is readTail on a file already open: the stat and the read are the
+// package's seams (statOpen, readAll), and a section reader needs no Seek.
+func tailOf(f *os.File, p string, limit int64) ([]byte, error) {
+	info, err := statOpen(f)
 	if err != nil {
 		return nil, err
 	}
@@ -426,12 +432,11 @@ func readTail(p string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("lease: %s is %s, not a regular file", named(p), info.Mode().Type())
 	}
 	cut := info.Size() > limit
+	start := int64(0)
 	if cut {
-		if _, err := f.Seek(info.Size()-limit, io.SeekStart); err != nil {
-			return nil, err
-		}
+		start = info.Size() - limit
 	}
-	b, err := io.ReadAll(io.LimitReader(f, limit))
+	b, err := readAll(io.NewSectionReader(f, start, limit))
 	if err != nil {
 		return nil, err
 	}
@@ -449,10 +454,8 @@ func readTail(p string, limit int64) ([]byte, error) {
 // write: a lock token is a few dozen bytes, so a file past 512 is not one, and
 // a FIFO or a directory is not read at all.
 func readSmall(p string) []byte {
-	b, err := readAtMost(p, 512)
-	if err != nil {
-		return nil
-	}
+	// readAtMost returns no bytes with an error, so the error needs no branch.
+	b, _ := readAtMost(p, 512)
 	return b
 }
 
