@@ -237,6 +237,15 @@ func TestLockExcludesTimesOutAndReclaimsDebris(t *testing.T) {
 		t.Fatalf("a held lock must time out, got %v", err)
 	}
 	unlock()
+	// Every attempt below this line must ACQUIRE, so each one is budgeted by
+	// waitFor and not by shortLocks: 30ms is the budget for the timeout asserted
+	// above, and on an attempt that must succeed it asserts the SPEED OF THIS
+	// MACHINE instead of the code. This line was missing, and the stale-lock
+	// reclaim underneath failed at a 1-minute load of 21 -- "a stale lock must be
+	// reclaimed: lock held for over 30ms" -- which is the budget reporting itself
+	// as a defect in the lock. The comment on waitFor said all of this already;
+	// the call was simply not made here.
+	waitFor(true)
 	unlock, err = s.lock(p)
 	if err != nil {
 		t.Fatalf("a released lock must be takeable: %v", err)
