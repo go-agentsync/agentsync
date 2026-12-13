@@ -22,7 +22,7 @@ happened to message and ask.
 
     agentsync claim [--ttl 45m] [--note "..."] [--keep-lease "<why>"] [--wait 30m [--every 15s]] <resource>...
     agentsync release <resource>...
-    agentsync claims [--all]
+    agentsync claims [--all] [--renewals K]
     agentsync tell [-f file] <resource> <what the holder needs to know>
     agentsync tell <resource> -- <text that begins with a dash>
     agentsync messages [--max-age 24h] <resource>
