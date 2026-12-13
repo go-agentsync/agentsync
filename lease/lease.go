@@ -28,7 +28,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -848,10 +847,11 @@ func readAtMost(p string, limit int64) ([]byte, error) {
 	// machine run this read from a gate hook on every tool call. One such file
 	// in the claims directory wedges the whole fleet, silently and without a
 	// refusal to point at: the opposite of the bounded, named refusal the rest
-	// of this file is built on. The flag is defined for every GOOS we build
-	// for (checked, not remembered: 2026-12-11); on Windows it is inert, and
+	// of this file is built on. openNonBlock carries the flag, because js/wasm
+	// and wasip1/wasm define no O_NONBLOCK and this line said otherwise until
+	// a cross-build refuted it (2026-12-13); on Windows it is inert, and
 	// Windows has no mkfifo.
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(p, os.O_RDONLY|openNonBlock, 0)
 	if err != nil {
 		// A file that is not there is not a file we failed to read: the caller
 		// tells those apart (takeOver retries the create on ErrNotExist), so the
