@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -12,6 +13,104 @@ import (
 
 // Item 1: a FIFO at MEMORY.md must be a refusal that names it, from mem-fold
 // and from orphans, not a wait for a writer that never comes.
+// A reachable memory that cannot be read must stop mem-fold before it moves
+// anything: the "was reachable" set it compares against would be short, and a
+// fold that drops a memory is the failure it must never have.
+func TestFoldRefusesWhenAReachableMemoryCannotBeRead(t *testing.T) {
+	dir, index := memEnv(t)
+	writeMem(t, dir, "hub.md", "# Hub\n\nCollects.\n")
+	body := "# Memory index\n\n## Lessons\n- [a](a.md): one\n- [b](b.md): two\n"
+	writeMem(t, dir, "MEMORY.md", body)
+	if err := syscall.Mkfifo(filepath.Join(dir, "a.md"), 0o600); err != nil {
+		t.Skipf("no FIFOs here: %v", err)
+	}
+	writeMem(t, dir, "b.md", "# b\n")
+	indexInfo, err := os.Stat(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubInfo, err := os.Stat(filepath.Join(dir, "hub.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- memFold([]string{"--hub", "hub"}) }()
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatal("mem-fold went on past a memory it could not read")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("mem-fold never returned on a FIFO memory")
+	}
+	if got := indexText(t, index); got != body {
+		t.Errorf("the index changed although the fold was refused:\n%s", got)
+	}
+	// Refused BEFORE any write: a later recount that fails and puts the files
+	// back leaves the same bytes, but on new files (rename replaces the inode).
+	for name, before := range map[string]os.FileInfo{"MEMORY.md": indexInfo, "hub.md": hubInfo} {
+		now, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || !os.SameFile(before, now) {
+			t.Errorf("%s was rewritten although the fold was refused before writing", name)
+		}
+	}
+}
+
+// The re-count after the write reads the hub too, which the count before did
+// not (nothing linked it). A memory only the hub reaches, and that cannot be
+// read, must put both files back and say so, not leave the fold half done.
+func TestFoldPutsBothFilesBackWhenTheRecountCannotRead(t *testing.T) {
+	dir, index := memEnv(t)
+	hub := "# Hub\n\nCollects.\n\n- [x](x.md)\n"
+	writeMem(t, dir, "hub.md", hub)
+	body := "# Memory index\n\n## Lessons\n- [b](b.md): one\n- [c](c.md): two\n"
+	writeMem(t, dir, "MEMORY.md", body)
+	writeMem(t, dir, "b.md", "# b\n")
+	writeMem(t, dir, "c.md", "# c\n")
+	if err := syscall.Mkfifo(filepath.Join(dir, "x.md"), 0o600); err != nil {
+		t.Skipf("no FIFOs here: %v", err)
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- memFold([]string{"--hub", "hub"}) }()
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatal("mem-fold reported success although its recount could not read")
+		}
+		// The unreadable memory is what is said, not a count of "lost" memories
+		// computed from a recount that never happened.
+		if !strings.Contains(err.Error(), "x.md") || strings.Contains(err.Error(), "stop being reachable") {
+			t.Errorf("the refusal does not name the unreadable memory: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("mem-fold never returned on a FIFO memory")
+	}
+	if got := indexText(t, index); got != body {
+		t.Errorf("the index was not put back:\n%s", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "hub.md")); string(got) != hub {
+		t.Errorf("the hub was not put back:\n%s", got)
+	}
+}
+
+// The directory lists, but the walk cannot read the index: not reached, and
+// not cached either (a cached nil would answer for every later record).
+func TestReachedViaDoesNotCacheAWalkThatFailedAfterListing(t *testing.T) {
+	dir, index := memEnv(t)
+	writeMem(t, dir, "a.md", "# a\n")
+	os.Remove(index)
+	if err := syscall.Mkfifo(index, 0o600); err != nil {
+		t.Skipf("no FIFOs here: %v", err)
+	}
+	cache := map[string]map[string]bool{}
+	if reachedVia(record{Index: index, Name: "a"}, cache) {
+		t.Error("an unreadable index reported a memory as reached")
+	}
+	if len(cache) != 0 {
+		t.Errorf("a failed walk was cached: %v", cache)
+	}
+}
+
 func TestAFifoAsTheIndexIsRefusedByFoldAndOrphans(t *testing.T) {
 	dir, index := memEnv(t)
 	writeMem(t, dir, "defect-lessons-index.md", "# Hub\n\nCollects lessons.\n")
