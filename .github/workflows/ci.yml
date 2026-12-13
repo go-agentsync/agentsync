@@ -211,13 +211,24 @@ jobs:
           # report "same", whatever the package it did not open contains.
           # FOUR is the MODULE-LOCAL part of that closure, in
           # go-fleettools/fleettools (the module this pin installs from, not
-          # this one). Measured 2026-12-13 with `go list -deps ./cmd/vulngate`
-          # in a clone of fleettools v0.226.0 on go1.27.5: 214 packages, of
-          # which four are module-local (cmd/vulngate, internal/cli,
-          # internal/fleet, internal/ghtoken), five are outside the module in
-          # THREE external modules (github.com/spf13/cobra, github.com/spf13/pflag,
-          # and golang.org/x/mod's semver, module and internal/lazyregexp),
-          # and 205 are the standard library. The three external MODULES are
+          # this one). Re-run it verbatim, in a clone of fleettools v0.226.0
+          # on go1.27.5:
+          #   GOOS=linux GOARCH=amd64 CGO_ENABLED=1 go list -deps ./cmd/vulngate
+          # It prints 216 packages (measured 2026-12-13), of which four are
+          # module-local (cmd/vulngate, internal/cli, internal/fleet,
+          # internal/ghtoken), five are outside the module in THREE external
+          # modules (github.com/spf13/cobra, github.com/spf13/pflag, and
+          # golang.org/x/mod's semver, module and internal/lazyregexp), and
+          # 207 are the standard library. The count depends on the target:
+          # CGO_ENABLED=0 gives 215/206 (same 4 local, 5 external), and the
+          # darwin/arm64 default of a developer's laptop gives 214/205. The
+          # figures above assume CGO_ENABLED=1 because that is what this
+          # lane sees: go's cgo doc says cgo "is enabled by default for native
+          # builds" and is off by default only when cross-compiling or when no
+          # C compiler is on PATH, and the ubuntu-latest image lists gcc
+          # (runner-images Ubuntu2404-Readme.md, read 2026-12-13). The partition
+          # (4 local, 5 external, 3 modules) is the same in all three. The
+          # three external MODULES are
           # not diffed because they are not this module's code to change:
           # both binaries record cobra v1.10.2,
           # pflag v1.1.0 and x/mod v0.43.0, and `go version -m` is where that
