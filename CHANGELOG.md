@@ -41,7 +41,11 @@
     `gitpush`/`ghmerge` gate **refuses** rather than waving everyone through —
     it used to allow, with the only evidence on a stream nobody reads, which
     made the gate switchable off by anyone with write access to the directory.
-    The refusal names the file; one `rm` ends it.
+    The refusal names the file; one `rm` ends it. That state has a name in the
+    API, which the paragraph above describes without ever spelling: the new
+    exported `lease.ErrUnread` (`lease/lease.go`), which a caller tests with
+    `errors.Is` to tell "this file says nothing is held" from "this file could
+    not be read, so it may say anything".
   - **A holder's name can no longer repaint the line that quotes it.** `Owner`,
     `Resource` and `Note` are text another session chose, printed into
     refusals, into `claims`, and into the notices the gate hands to **another
@@ -193,7 +197,9 @@
   `(unresolved)` and is never guessed. `claims` prints a `WARNING` under a lease
   whose holder has renewed more than K times in a row (`--renewals K`, default
   3) while another session waits; the count is stored in the lease. Nothing is
-  revoked. (#59)
+  revoked. Resolving that holder name is what brings this module its second
+  external dependency, `github.com/go-agentsync/agentscope` v0.17.0; the same
+  release that adds the hint adds the module it reads the name from. (#59)
 
 ## v0.16.0 - 2026-11-28
 
@@ -201,7 +207,16 @@
   Windows) instead of a `.lock` file removed once it is old: it is released when
   a session dies, even by `kill -9`. v0.15.x sessions do not take that lock,
   so the old race remains until every session runs v0.16.0 or later (README,
-  "The file lock"). (#58)
+  "The file lock"). Taking the lock through `flock` is also what adds
+  `golang.org/x/sys` v0.50.0 to `go.mod`: an advisory lock is a syscall, not a
+  file. (#58)
+- The same change carries this release's whole CI and fuzzing surface, which is
+  larger than the entry above suggests: a fuzz target `FuzzParseToken` over the
+  lease parser with ten committed seeds in `lease/testdata/fuzz/`, and three new
+  workflow lanes — `fuzz FuzzParseToken`, `vet for solaris`, and `govulncheck,
+  GOOS=windows, judged by vulngate` (pinned at `vulngate@v0.156.0`). A lock
+  taken through `x/sys` is a per-platform code path, so the lanes and the target
+  are part of the lock, not housekeeping beside it. (#58)
 
 ## v0.15.1 - 2026-11-28
 
@@ -493,6 +508,11 @@ where it is: a tag is never moved or reused.
   does; it allows when this session holds it, an organisation claim counting,
   and allows whenever it cannot read its input. `lease.Store.Covering` lists the
   leases about a repository. (#28)
+- With that hook, `go.mod` gains a `require` block for the first time:
+  `github.com/go-gitsafe/gitsafe` v0.49.0, this module's first external
+  dependency of any kind. Until v0.7.0 the file held nothing but the module path
+  and the `go` directive, so this is the release where a `govulncheck` finding
+  can first be about code that is not the standard library. (#28)
 - The Go toolchain is raised to 1.27.4, the release carrying the fix for
   GO-2026-6859. (#29)
 
@@ -503,6 +523,9 @@ where it is: a tag is never moved or reused.
   `tell -f file <resource>` to read the message from a file, and its
   confirmation echoes one truncated line of what was stored. A message that
   merely begins with a dash followed by a space is still a message. (#25)
+- CI only: the `vulngate` pin is bumped twice, from v0.31.0 to v0.46.0 (#18) and
+  from v0.46.0 to v0.72.0 (#21) — two steps, which the tag-to-tag diff shows as
+  one. No change to the program.
 
 ## v0.6.0 - 2026-10-25
 
@@ -511,6 +534,8 @@ where it is: a tag is never moved or reused.
   refusal unchanged at the deadline. It takes one resource, and `--every 0` is
   refused. (#19)
 - The Go toolchain is raised to 1.27.3, the one the security gate judges. (#20)
+- CI only: the `vulngate` pin is bumped from v0.20.1 to v0.31.0 (#17). No change
+  to the program.
 
 ## v0.5.3 - 2026-10-18
 
