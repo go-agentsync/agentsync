@@ -253,6 +253,7 @@ func TestFreeTextArgumentsMayBeginWithADash(t *testing.T) {
 	if err := os.WriteFile(idx, []byte("# Memory index\n\n## Landing\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("AGENTSYNC_MEMORY", idx) // mem-add refuses an index that is not this directory's
 	if err := memAdd([]string{"--index", idx, "thing", line}); err != nil {
 		t.Fatalf("an index line beginning with a dash was refused: %v", err)
 	}

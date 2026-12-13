@@ -17,6 +17,22 @@ import (
 	"github.com/go-gitsafe/gitsafe/shellcmd"
 )
 
+// maxHookPayload bounds the hook payload read from stdin. A payload is a tool
+// call (and, after, its response), far below this; whatever feeds the pipe does
+// not get to choose how much of the hook's memory it takes.
+const maxHookPayload = 16 << 20
+
+// readPayload reads stdin up to maxHookPayload bytes and REFUSES a longer one:
+// a prefix would be parsed as a different, shorter payload, and the caller reads
+// every error as "could not read" and acts on that.
+func readPayload(stdin io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(stdin, maxHookPayload+1))
+	if err == nil && len(b) > maxHookPayload {
+		return nil, fmt.Errorf("the hook payload is over %d bytes", maxHookPayload)
+	}
+	return b, err
+}
+
 // gate refuses a publishing command aimed at a repository whose claim the
 // session does not hold.
 //
@@ -164,7 +180,7 @@ func gateHook(stdin io.Reader, out, errOut io.Writer, env gateEnv) {
 			RunInBackground any `json:"run_in_background"`
 		} `json:"tool_input"`
 	}
-	b, err := io.ReadAll(stdin)
+	b, err := readPayload(stdin)
 	if err != nil || json.Unmarshal(b, &p) != nil {
 		fmt.Fprintln(errOut, "agentsync gate: could not read the hook payload; allowing (a refusal is not a verdict)")
 		return
@@ -212,7 +228,14 @@ func gateHook(stdin io.Reader, out, errOut io.Writer, env gateEnv) {
 		if trackerWrite(inv) {
 			// A tracker write touches no file of the holder's, so it needs no lease; the
 			// holder is only named, so someone can tell them.
-			if l := env.holder(repo); l != nil {
+			l, herr := env.holder(repo)
+			if herr != nil {
+				// A tracker write is allowed either way; what is said is that the
+				// holder could not be named, not that there is none.
+				notice = append(notice, fmt.Sprintf("agentsync gate: could not tell who holds %s (%v); %s writes to its tracker only, which needs no lease",
+					repo, herr, inv.prog))
+			}
+			if l != nil {
 				// ⛔⛔ THE LAST ARGUMENT IS THE REPO, NOT THE OWNER. It used to be
 				// short(l.Owner), so this notice told every session to run
 				// `agentsync tell <session-id> ...` -- and `tell` takes a RESOURCE.
@@ -307,22 +330,25 @@ func trackerWrite(inv invocation) bool {
 	return true
 }
 
-// holder is the live claim of ANOTHER session covering repo, or nil.
-func (g gateEnv) holder(repo string) *lease.Lease {
-	// Covering answers a list only when it read every lease, and nil with an
-	// error for a missing directory, a file where the directory should be and a
-	// torn lease alike. Nobody known to hold is the right answer to all three
-	// (a refusal is not a verdict), so the error is not asked for twice: a
-	// Stat before it and an `if err` after it each survived a mutation sweep,
-	// because deleting either left Covering's answer to say the same.
-	ls, _ := g.store.Covering(repo)
+// holder is the live claim of ANOTHER session covering repo, or nil. A store
+// that is not there, or is not a directory, has no holder (nil, nil). A store
+// that is there and could not be READ is an error: "nobody holds" and "I could
+// not tell" are two answers, and the caller says which.
+func (g gateEnv) holder(repo string) (*lease.Lease, error) {
+	if info, err := os.Stat(g.store.Dir); err != nil || !info.IsDir() {
+		return nil, nil
+	}
+	ls, err := g.store.Covering(repo)
+	if err != nil {
+		return nil, err
+	}
 	now := g.now()
 	for i := range ls {
 		if !ls[i].Expired(now) && ls[i].Owner != g.owner {
-			return &ls[i]
+			return &ls[i], nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // decide returns the refusal for publishing into repo, or "" to allow.

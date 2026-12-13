@@ -49,7 +49,10 @@ func foldSandbox(t *testing.T, index string) {
 func TestFoldMovesTheRowsAndKeepsThemReachable(t *testing.T) {
 	dir, index := anIndexWithALandingBlock(t)
 	all, _ := memoriesIn(dir)
-	was := reachableFrom(index, dir, all)
+	was, err := reachableFrom(index, dir, all)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	out := capture(t, func() {
 		if err := memFold([]string{"--hub", "hub"}); err != nil {
@@ -72,7 +75,10 @@ func TestFoldMovesTheRowsAndKeepsThemReachable(t *testing.T) {
 			t.Errorf("%s did not land in the hub", n)
 		}
 	}
-	now := reachableFrom(index, dir, all)
+	now, err := reachableFrom(index, dir, all)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(now) != len(was) {
 		t.Errorf("reachable %d → %d; folding must not lose one", len(was), len(now))
 	}

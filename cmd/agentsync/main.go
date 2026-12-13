@@ -34,6 +34,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-agentsync/agentscope/names"
 	"github.com/go-agentsync/agentsync/lease"
@@ -47,7 +48,7 @@ var (
 	currentUser = user.Current
 	getwd       = os.Getwd
 	underTest   = testing.Testing
-	readIndex   = os.ReadFile
+	readIndex   = lease.ReadIndexFile
 )
 
 func home() string {
@@ -253,7 +254,9 @@ func recordPath() string {
 }
 
 func loadRecords() ([]record, error) {
-	b, err := os.ReadFile(recordPath())
+	// Bounded, non-blocking, refused by name: a FIFO at this path hung mem-verify
+	// and mem-add until killed, and a 64 MiB record cost 67 MB to read.
+	b, err := lease.ReadRecordFile(recordPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -264,19 +267,23 @@ func loadRecords() ([]record, error) {
 	return rs, json.Unmarshal(b, &rs)
 }
 
+// marshalRecords is the one encoding of the record file, shared by the write and
+// by the size check that runs before it. A variable so a test can make it fail:
+// a []record of strings cannot, which left both error returns unreachable.
+var marshalRecords = func(rs []record) ([]byte, error) { return json.MarshalIndent(rs, "", "  ") }
+
 func saveRecords(rs []record) error {
 	if err := os.MkdirAll(filepath.Dir(recordPath()), 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(rs, "", "  ")
+	b, err := marshalRecords(rs)
 	if err != nil {
 		return err
 	}
-	tmp := recordPath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, recordPath())
+	// Not recordPath()+".tmp": a symlink planted at that name sent the write to
+	// a file outside the store. WriteRecordFile stages under a name nobody can
+	// predict and refuses a record the reader would refuse.
+	return lease.WriteRecordFile(recordPath(), b)
 }
 
 // insert puts line into the index, once. It returns false when the line is
@@ -352,7 +359,7 @@ func (u usageError) Unwrap() error { return u.error }
 // lineFromFrontmatter builds "- [title](name.md): description" from the
 // memory's own frontmatter, and refuses naming what is missing.
 func lineFromFrontmatter(path, name string) (string, error) {
-	b, err := os.ReadFile(path)
+	b, err := lease.ReadIndexFile(path)
 	if err != nil {
 		return "", usageError{fmt.Errorf("cannot build an index line: %s.md is not readable (%v); give the line as a second argument", name, err)}
 	}
@@ -392,8 +399,15 @@ func memAdd(args []string) error {
 	// ⛔ The name is the file's stem; "x.md" is accepted and means "x". Passing
 	// the file name verbatim used to be recorded as "x.md" and match nothing.
 	name := strings.TrimSuffix(fs.Arg(0), ".md")
-	if name == "" || strings.ContainsAny(name, "/\\()") {
+	if !validMemoryName(name) {
 		return usageError{fmt.Errorf("%s: %q is not a memory name (the file's name beside the index, without .md)", usage, fs.Arg(0))}
+	}
+	// ⛔ THE WRITER IS BOUNDED BY THE SAME RULE AS THE READER. mem-verify refuses a
+	// record whose index is not this directory's (checkRecord), and mem-add used to
+	// write one anyway with --index, so the next mem-verify refused to read the
+	// store at all. Refuse here, before anything is read or written.
+	if err := checkRecord(record{Name: name, Index: *idx}, memoryIndex()); err != nil {
+		return err
 	}
 	var line string
 	if fs.NArg() == 2 {
@@ -412,14 +426,46 @@ func memAdd(args []string) error {
 		return usageError{fmt.Errorf("the index line must link the memory as [title](%s.md); %q does not (nothing would point at the file)", name, line)}
 	}
 
-	err := withIndexLease(func() error {
+	// Read the session's records BEFORE the index is touched: an unreadable
+	// record used to be found after the index line was written, leaving a
+	// partial write behind a failure.
+	rs, err := loadRecords()
+	if err != nil {
+		return err
+	}
+	// The record this call will add, if the name is new -- and, built BEFORE the
+	// index is written, whether the record file would still hold it.
+	known := false
+	for _, r := range rs {
+		if r.Name == name {
+			known = true
+		}
+	}
+	var next []record
+	err = withIndexLease(func() error {
 		b, err := readIndex(*idx)
 		if err != nil {
 			return err
 		}
 		out, changed := insert(string(b), line, *section)
+		if !known {
+			// Remember where the line actually lives, so a later repair restores it
+			// there rather than at the bottom of the file.
+			sec := *section
+			if sec == "" {
+				sec = enclosingSection(out, line)
+			}
+			next = append(append([]record(nil), rs...), record{Name: name, Line: line, Section: sec, Index: *idx, Added: time.Now()})
+			// ⛔ THE RECORD IS CHECKED BEFORE THE INDEX IS WRITTEN. An oversized
+			// record used to be found by saveRecords AFTER the index line was on
+			// disk: the command failed and left the index changed with nothing
+			// recorded, so mem-verify could never repair it.
+			if err := recordsFit(next); err != nil {
+				return err
+			}
+		}
 		if changed {
-			if err := os.WriteFile(*idx, []byte(out), 0o644); err != nil {
+			if err := lease.WriteIndexFile(*idx, []byte(out)); err != nil {
 				return err
 			}
 		}
@@ -439,24 +485,23 @@ func memAdd(args []string) error {
 		return err
 	}
 
-	rs, err := loadRecords()
+	if known {
+		return nil
+	}
+	return saveRecords(next)
+}
+
+// recordsFit refuses a record set the record file could not hold, with the same
+// encoding saveRecords writes, so the answer is the one WriteRecordFile gives.
+func recordsFit(rs []record) error {
+	b, err := marshalRecords(rs)
 	if err != nil {
 		return err
 	}
-	for _, r := range rs {
-		if r.Name == name {
-			return nil
-		}
+	if len(b) > lease.MaxRecordFile {
+		return fmt.Errorf("%w: the session's records would be %d bytes, past the %d every reader accepts; the index was not changed", lease.ErrOversize, len(b), lease.MaxRecordFile)
 	}
-	// Remember where the line actually lives, so a later repair restores it
-	// there rather than at the bottom of the file.
-	sec := *section
-	if sec == "" {
-		if b, err := os.ReadFile(*idx); err == nil {
-			sec = enclosingSection(string(b), line)
-		}
-	}
-	return saveRecords(append(rs, record{Name: name, Line: line, Section: sec, Index: *idx, Added: time.Now()}))
+	return nil
 }
 
 // rowLinking returns the index row that links to name's memory file, or "" if
@@ -504,36 +549,70 @@ func dropRows(index, name string) (string, bool) {
 // ⚠ The cache is the CALLER's, not a package variable: one mem-verify run is
 // one snapshot of the index, but two runs in one process (the tests) must not
 // share an answer taken before the index was rewritten.
-func reachedVia(r record, cache map[string]map[string]bool) bool {
+func reachedVia(r record, cache map[string]map[string]bool) (bool, error) {
 	got, ok := cache[r.Index]
 	if !ok {
 		dir := filepath.Dir(r.Index)
 		all, err := memoriesIn(dir)
 		if err != nil {
 			// ⛔ A WALK THAT COULD NOT READ MUST NOT REPORT "NOT REACHED". That
-			// answer is indistinguishable from a real loss and would have every
-			// row re-inserted at once. Caching the empty result would repeat it
-			// for every record, so this deliberately does not cache.
-			return false
+			// answer is indistinguishable from a real loss, and mem-verify
+			// --repair answered it by rewriting the index (measured: 95 -> 134
+			// bytes from one unreadable link source). It is an ERROR, which the
+			// caller must refuse on, and it is not cached.
+			return false, err
 		}
-		got = reachableFrom(r.Index, dir, all)
+		var werr error
+		if got, werr = reachableFrom(r.Index, dir, all); werr != nil {
+			return false, werr // unread: not cached, and not an answer
+		}
 		cache[r.Index] = got
 	}
-	return got[r.Name+".md"]
+	return got[r.Name+".md"], nil
 }
 
 // lineReached reports whether the record's own line links a memory that the
-// walk from the index reaches.
-func lineReached(r record, cache map[string]map[string]bool) bool {
-	reachedVia(r, cache) // fills the cache for this index
+// walk from the index reaches. An error means the walk could not read.
+func lineReached(r record, cache map[string]map[string]bool) (bool, error) {
+	if _, err := reachedVia(r, cache); err != nil { // fills the cache for this index
+		return false, err
+	}
 	got := cache[r.Index]
 	for _, m := range linkRE.FindAllStringSubmatch(r.Line, -1) {
 		if m[1] != "" && got[m[1]] {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
+
+// validMemoryName is the rule for a memory's name, in mem-add and again when a
+// record is read back: the file's stem beside the index, without a separator or a
+// parenthesis.
+func validMemoryName(name string) bool {
+	return name != "" && !strings.ContainsAny(name, "/\\()")
+}
+
+// checkRecord refuses a record this session's mem-add could not have written.
+//
+// ⛔ THE RECORD FILE IS INPUT, NOT STATE WE OWN. It lives in a directory every
+// session writes, and mem-verify --repair WRITES to the path it names: a record
+// whose index was another .md file got a line of its choosing appended to it
+// (36 -> 75 bytes, measured). So before anything is read or written, the index
+// must be exactly the one this directory's mem-add uses, and the name one it
+// would accept.
+func checkRecord(r record, index string) error {
+	if filepath.Clean(r.Index) != filepath.Clean(index) {
+		return fmt.Errorf("a record names %s as its index, which is not this directory's memory index (%s): refusing to read or write it", displayPath(r.Index), displayPath(index))
+	}
+	if !validMemoryName(r.Name) {
+		return fmt.Errorf("a record names %q, which is not a memory name: refusing it", lease.Display(r.Name))
+	}
+	return nil
+}
+
+// displayPath is a path made safe to print: escaped and bounded.
+func displayPath(p string) string { return lease.Display(p) }
 
 func memVerify(args []string) error {
 	reach := map[string]map[string]bool{}
@@ -552,8 +631,28 @@ func memVerify(args []string) error {
 	}
 	missing, changed, gone, hubbed := 0, 0, 0, 0
 	goneAt := map[int]bool{}
+	// Every record is checked BEFORE any is acted on, so a bad one cannot be
+	// reached after an earlier one has already written.
+	//
+	// ⛔ A BAD RECORD IS SKIPPED AND REPORTED, NOT FATAL. Returning at the first
+	// one hid every good record behind it and made the self-repairing
+	// saveRecords below unreachable, so one poisoned record wedged the store.
+	index := memoryIndex()
+	refused := map[int]bool{}
+	var refusals []error
 	for i, r := range rs {
-		b, err := os.ReadFile(r.Index)
+		if err := checkRecord(r, index); err != nil {
+			refused[i] = true
+			refusals = append(refusals, err)
+			fmt.Printf("REFUSED  %s (%v)\n", lease.Display(r.Name), err)
+		}
+	}
+	for i, r := range rs {
+		if refused[i] {
+			continue
+		}
+		nm := lease.Display(r.Name)
+		b, err := lease.ReadIndexFile(r.Index)
 		if err != nil {
 			return err
 		}
@@ -563,9 +662,14 @@ func memVerify(args []string) error {
 		// and this used to answer "ok" for it. "ok" now needs the line to be
 		// present AND to link a memory the walk from the index reaches (the one
 		// definition orphans uses). A walk that could not read says nothing
-		// either way, so it falls through to the checks below.
-		if strings.Contains(string(b), r.Line) && lineReached(r, reach) {
-			fmt.Printf("ok       %s\n", r.Name)
+		// either way: it REFUSES, naming what it could not read, because falling
+		// through to the repair below rewrote the index on an unread input.
+		reached, rerr := lineReached(r, reach)
+		if rerr != nil {
+			return fmt.Errorf("mem-verify: cannot tell whether %s is reached, so nothing was changed: %w", lease.Display(r.Name), rerr)
+		}
+		if strings.Contains(string(b), r.Line) && reached {
+			fmt.Printf("ok       %s\n", nm)
 			continue
 		}
 		// The recorded text is gone, but the entry may simply have been
@@ -588,16 +692,16 @@ func memVerify(args []string) error {
 					if !cut {
 						return nil
 					}
-					return os.WriteFile(r.Index, []byte(out), 0o644)
+					return lease.WriteIndexFile(r.Index, []byte(out))
 				}); err != nil {
 					return err
 				}
-				fmt.Printf("gone     %s (dangling index row removed)\n", r.Name)
+				fmt.Printf("gone     %s (dangling index row removed)\n", nm)
 				goneAt[i] = true
 				gone++
 				continue
 			}
-			fmt.Printf("changed  %s\n", r.Name)
+			fmt.Printf("changed  %s\n", nm)
 			rs[i].Line = row
 			changed++
 			continue
@@ -621,7 +725,7 @@ func memVerify(args []string) error {
 		// silently stopped being verified. Asking only once an entry is already
 		// unreachable cannot make that mistake.
 		if _, err := os.Stat(memoryFile(r)); errors.Is(err, os.ErrNotExist) {
-			fmt.Printf("gone     %s (deleted, not put back)\n", r.Name)
+			fmt.Printf("gone     %s (deleted, not put back)\n", nm)
 			goneAt[i] = true
 			gone++
 			continue
@@ -637,20 +741,22 @@ func memVerify(args []string) error {
 		// one-hop test put every folded row straight back, so the index could
 		// never shrink. The command meant to protect the index was holding it
 		// above its own read limit.
-		if reachedVia(r, reach) {
-			fmt.Printf("hubbed   %s\n", r.Name)
+		// The walk was taken (or refused, above) for this index already, so this
+		// reads its cache and cannot meet an unread input.
+		if reach[r.Index][r.Name+".md"] {
+			fmt.Printf("hubbed   %s\n", nm)
 			hubbed++
 			continue
 		}
 		missing++
 		if !*repair {
-			fmt.Printf("MISSING  %s\n", r.Name)
+			fmt.Printf("MISSING  %s\n", nm)
 			continue
 		}
 		// A record from before mem-add refused linkless lines: re-inserting its
 		// text would repeat the bug, so say what is needed instead.
 		if !strings.Contains(r.Line, "("+r.Name+".md)") {
-			fmt.Printf("MISSING  %s (the recorded line has no link; add one with: agentsync mem-add %s)\n", r.Name, r.Name)
+			fmt.Printf("MISSING  %s (the recorded line has no link; add one with: agentsync mem-add %s)\n", nm, nm)
 			continue
 		}
 		if err := withIndexLease(func() error {
@@ -659,11 +765,11 @@ func memVerify(args []string) error {
 				return err
 			}
 			out, _ := insert(string(b), r.Line, r.Section)
-			return os.WriteFile(r.Index, []byte(out), 0o644)
+			return lease.WriteIndexFile(r.Index, []byte(out))
 		}); err != nil {
 			return err
 		}
-		fmt.Printf("REPAIRED %s\n", r.Name)
+		fmt.Printf("REPAIRED %s\n", nm)
 	}
 	if gone > 0 {
 		// Forget the records whose memory is gone, so a later run neither
@@ -713,6 +819,10 @@ func memVerify(args []string) error {
 			hubbed, map[bool]string{true: "y is", false: "ies are"}[hubbed == 1])
 		fmt.Println("That is the index being compacted, not a loss: nothing to do, and")
 		fmt.Println("re-adding the rows would undo the only thing that keeps it readable.")
+	}
+	if len(refusals) > 0 {
+		fmt.Printf("\n%d record(s) were refused and not checked; every other record above was.\n", len(refusals))
+		return fmt.Errorf("mem-verify: %d record(s) refused: %w", len(refusals), errors.Join(refusals...))
 	}
 	if missing == 0 && gone == 0 {
 		fmt.Println("\nEvery memory this session registered is still reachable.")
@@ -980,29 +1090,71 @@ const messageWindow = 24 * time.Hour
 // showMessages prints what has been left about a resource, and says so when it
 // is hiding something.
 func showMessages(s lease.Store, resource string) {
-	live, dropped, err := s.Messages(resource, messageWindow)
+	writeMessages(os.Stdout, os.Stderr, s, resource)
+}
+
+// What one claim prints of an inbox, at most. A bound on what is READ is not a
+// bound on what is PRINTED: 130 messages of 127 bytes each, all inside the 1 MiB
+// inbox limit, printed 6,240,000 bytes on one claim, into a session's context.
+const (
+	maxShownMessages = 20        // the newest this many
+	maxShownText     = 400       // bytes of one message's text
+	maxShownBytes    = 16 * 1024 // bytes of text over all of them
+)
+
+// writeMessages is showMessages with its streams, so a test can count what is
+// printed. The newest messages are the ones shown; the count of the rest is said.
+func writeMessages(out, errOut io.Writer, s lease.Store, resource string) {
+	live, dropped, evicted, err := s.MessagesEvicted(resource, messageWindow)
 	if err != nil {
 		// Not fatal: a claim that succeeded has succeeded, and saying nothing
 		// about an unreadable inbox is the only outcome worse than saying this.
-		fmt.Fprintf(os.Stderr, "         (its messages could not be read: %v)\n", err)
+		fmt.Fprintf(errOut, "         (its messages could not be read: %v)\n", err)
 		return
 	}
-	for _, m := range live {
-		fmt.Printf("         ← %s, %s: %s\n", short(m.From), m.At.Format("15:04:05"), oneLine(m.Text))
+	shown, budget := 0, maxShownBytes
+	// Walk newest first to decide what fits, then print oldest first.
+	first := len(live)
+	for first > 0 && shown < maxShownMessages && budget > 0 {
+		first--
+		shown++
+		budget -= min(len(live[first].Text), maxShownText)
+	}
+	hidden := first
+	for _, m := range live[first:] {
+		fmt.Fprintf(out, "         ← %s, %s: %s\n", short(m.From), m.At.Format("15:04:05"), clip(oneLine(m.Text), maxShownText))
+	}
+	if hidden > 0 {
+		fmt.Fprintf(out, "         (%d more message(s) not shown; agentsync messages %s for all)\n", hidden, lease.Display(resource))
 	}
 	if dropped > 0 {
-		fmt.Printf("         (%d older or unreadable message(s) not shown; agentsync messages %s --max-age 0 for all)\n",
-			dropped, resource)
+		fmt.Fprintf(out, "         (%d older or unreadable message(s) not shown; agentsync messages %s --max-age 0 for all)\n",
+			dropped, lease.Display(resource))
+	}
+	if evicted > 0 {
+		fmt.Fprintf(out, "         (%d older message line(s) were not read at all: only the newest are; no --max-age brings them back, agentsync forget %s clears the inbox)\n",
+			evicted, lease.Display(resource))
 	}
 	if len(live) > 0 {
-		fmt.Printf("         (agentsync forget %s once you have acted on them)\n", resource)
+		fmt.Fprintf(out, "         (agentsync forget %s once you have acted on them)\n", resource)
 	}
+}
+
+// clip shortens s to at most n bytes, on a rune boundary, and says it did.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }
 
 // oneLine keeps a multi-line message from breaking the column this prints in,
 // without throwing any of it away.
 func oneLine(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	return lease.DisplayText(strings.Join(strings.Fields(s), " "))
 }
 
 var errUnavailable = errors.New("at least one resource is held by another session")
@@ -1112,12 +1264,36 @@ func claims(args []string) error {
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	ls, err := store().List()
+	ls, unread, err := store().Inventory()
 	if err != nil {
 		return err
 	}
-	lines := store().Lines()
+	// ⛔ A lease file that could not be read is NOT a free resource: List skips it,
+	// so without this the listing below would say "nobody holds it" about a
+	// resource somebody may hold. Each one is named, escaped.
+	for _, u := range unread {
+		fmt.Printf("UNREAD   %s\n", lease.Display(u.Error()))
+	}
+	// ⛔ A queue file that could not be read is a line that may exist: the count
+	// reaches the reader on a line of its own and the exit status is non-zero, so a
+	// short list never looks complete. The listing error is not read here: it is the
+	// error of the very ReadDir Inventory made above and returned if it failed.
+	lines, qunread, _ := store().ReadLines()
+	done := func() error {
+		if qunread == 0 {
+			return nil
+		}
+		fmt.Printf("UNREAD   %d queue file(s) could not be read; the lines listed may be incomplete\n", qunread)
+		return exitError(1)
+	}
 	if len(ls) == 0 && len(lines) == 0 {
+		if len(unread) > 0 {
+			fmt.Printf("no readable lease; %d lease file(s) could not be read, so nothing can be said to be free\n", len(unread))
+			return done()
+		}
+		if qunread > 0 {
+			return done()
+		}
 		fmt.Println("no resource is claimed")
 		return nil
 	}
@@ -1166,15 +1342,19 @@ func claims(args []string) error {
 	}
 	sort.Strings(free)
 	for _, r := range free {
-		fmt.Printf("%-8s %-42s nobody holds it\n         in line: %s\n", "free", r, lineText(lines[r]))
+		holds := "nobody holds it"
+		if len(unread) > 0 {
+			holds = fmt.Sprintf("no readable lease holds it (%d unread)", len(unread))
+		}
+		fmt.Printf("%-8s %-42s %s\n         in line: %s\n", "free", lease.Display(r), holds, lineText(lines[r]))
 	}
 	if hidden > 0 {
 		fmt.Printf("\n%d expired lease(s) not shown; --all to see them.\n", hidden)
 	}
-	if len(shown) == 0 && len(free) == 0 {
+	if len(shown) == 0 && len(free) == 0 && len(unread) == 0 && qunread == 0 {
 		fmt.Println("nothing is held right now.")
 	}
-	return nil
+	return done()
 }
 
 // defaultRenewalWarn is K: the number of renewals past a waiting queue after

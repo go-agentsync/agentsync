@@ -136,7 +136,7 @@ func gatePost(stdin io.Reader, out, errOut io.Writer, env gateEnv) {
 			Command string `json:"command"`
 		} `json:"tool_input"`
 	}
-	b, err := io.ReadAll(stdin)
+	b, err := readPayload(stdin)
 	if err != nil || json.Unmarshal(b, &p) != nil {
 		fmt.Fprintln(errOut, "agentsync gate --post: could not read the hook payload; releasing nothing")
 		return
@@ -258,10 +258,13 @@ func notSucceeded(raw []byte) string {
 // rule, and the copy fell behind: a lease taken under the clone directory name
 // `owner-repo` was refused to every other session and then never released by
 // the publish it was taken for, surviving until it went idle.
-func (g gateEnv) mine(repo string) []lease.Lease {
+func (g gateEnv) mine(repo string) ([]lease.Lease, error) {
 	// A missing or unreadable claims directory, or a torn lease in it, comes back
-	// as an error with no leases: nothing is this session's, so nothing is released.
-	ls, _ := g.store.Covering(repo)
+	// as an error: whatever it covers is still returned, nothing else is this
+	// session's, so nothing else is released -- but the error is the caller's to
+	// SAY, because a lease that was not found because it could not be read is
+	// not a lease that was not there.
+	ls, err := g.store.Covering(repo)
 	key := lease.Normalize(repo)
 	var out []lease.Lease
 	for _, l := range ls {
@@ -270,14 +273,18 @@ func (g gateEnv) mine(repo string) []lease.Lease {
 			out = append(out, l)
 		}
 	}
-	return out
+	return out, err
 }
 
 // finish releases this session's lease on repo after prog succeeded, and says
 // what it did, including a lease it kept and why.
 func (g gateEnv) finish(repo, prog string) []string {
 	var said []string
-	for _, l := range g.mine(repo) {
+	mine, merr := g.mine(repo)
+	if merr != nil {
+		said = append(said, fmt.Sprintf("agentsync: %s succeeded, but a lease of this session's may not have been found: %s", prog, lease.Display(merr.Error())))
+	}
+	for _, l := range mine {
 		rel, kept, err := g.store.ReleaseUnlessKept(l.Resource, g.owner)
 		// Both names below come out of a file in a world-writable directory,
 		// and the narrowest thing `mine` tests is Owner, which is forgeable
@@ -314,7 +321,11 @@ func (g gateEnv) idleText() string {
 // touch records the publish this session was just allowed as activity on every
 // lease of its own that covers repo.
 func (g gateEnv) touch(repo string, errOut io.Writer) {
-	for _, l := range g.mine(repo) {
+	mine, merr := g.mine(repo)
+	if merr != nil {
+		fmt.Fprintf(errOut, "agentsync gate: could not look for this session's lease to record activity: %s\n", lease.Display(merr.Error()))
+	}
+	for _, l := range mine {
 		if _, err := g.store.Touch(l.Resource, g.owner); err != nil {
 			// Same reasoning as finish: Touch gets the real name, the notice
 			// gets the spelled-out one.
@@ -379,7 +390,7 @@ func describe(l lease.Lease, now time.Time, idle time.Duration) string {
 		s += fmt.Sprintf(", takeable (idle limit %s)", idle)
 	}
 	if l.Keep != "" {
-		s += "; keep: " + l.Keep
+		s += "; keep: " + lease.Display(l.Keep)
 	}
 	return s
 }

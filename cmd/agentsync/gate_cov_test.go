@@ -113,19 +113,19 @@ func TestHolderOfAMissingOrTornStoreIsNil(t *testing.T) {
 	if _, err := s.Acquire("o/r", them, "", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if h := env.holder("o/r"); h == nil || h.Owner != them {
-		t.Fatalf("control: the other session's lease must be found, got %v", h)
+	if h, err := env.holder("o/r"); err != nil || h == nil || h.Owner != them {
+		t.Fatalf("control: the other session's lease must be found, got %v, %v", h, err)
 	}
 	if err := os.WriteFile(filepath.Join(s.Dir, "torn.lease"), []byte("{not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if h := env.holder("o/r"); h == nil || h.Owner != them {
-		t.Fatalf("a torn file beside a live lease erased its holder, got %v", h)
+	if h, err := env.holder("o/r"); err != nil || h == nil || h.Owner != them {
+		t.Fatalf("a torn file beside a live lease erased its holder, got %v, %v", h, err)
 	}
 	gone := env
 	gone.store = lease.Store{Dir: filepath.Join(t.TempDir(), "absent")}
-	if h := gone.holder("o/r"); h != nil {
-		t.Fatalf("a missing directory has no holder, got %v", h)
+	if h, err := gone.holder("o/r"); h != nil || err != nil {
+		t.Fatalf("a missing directory has no holder and no error, got %v, %v", h, err)
 	}
 	file := filepath.Join(t.TempDir(), "afile")
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
@@ -133,8 +133,23 @@ func TestHolderOfAMissingOrTornStoreIsNil(t *testing.T) {
 	}
 	notDir := env
 	notDir.store = lease.Store{Dir: file}
-	if h := notDir.holder("o/r"); h != nil {
-		t.Fatalf("a file is not a claims directory, got %v", h)
+	if h, err := notDir.holder("o/r"); h != nil || err != nil {
+		t.Fatalf("a file is not a claims directory, got %v, %v", h, err)
+	}
+}
+
+// A store that is there and holds a lease nobody could read is "could not tell",
+// not "nobody holds".
+func TestHolderOfAStoreWithAnUnreadableLeaseSaysSo(t *testing.T) {
+	env, s := gateFixture(t)
+	env.owner = me
+	big := make([]byte, lease.MaxRecordFile*2)
+	if err := os.WriteFile(filepath.Join(s.Dir, "o-r-big.lease"), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h, err := env.holder("o/r")
+	if h != nil || err == nil {
+		t.Fatalf("an unreadable lease must be an error, got %v, %v", h, err)
 	}
 }
 

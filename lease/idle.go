@@ -1,11 +1,13 @@
 package lease
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -71,8 +73,12 @@ func (s Store) lock(p string) (unlock func(), err error) {
 	for poll := 0; poll < 20*int(lockWait/time.Millisecond)+20; poll++ {
 		if f == nil {
 			var oerr error
-			if f, oerr = os.OpenFile(fp, os.O_CREATE|os.O_RDWR, 0o644); oerr != nil {
-				return func() {}, oerr
+			// O_NOFOLLOW: a dangling symlink at the sidecar's name made this
+			// O_CREATE create its TARGET, outside the store. And an open that fails
+			// names the file and says what to do: a directory here (EISDIR) used to
+			// surface as a bare error from every claim and every release.
+			if f, oerr = os.OpenFile(fp, os.O_CREATE|os.O_RDWR|openNoFollow, 0o644); oerr != nil {
+				return func() {}, fmt.Errorf("lease: the lock file %s cannot be opened (%w): this tool makes it as a regular file, so remove whatever is there by hand", named(fp), reason(oerr))
 			}
 		}
 		err := tryHold(f, fp, lp, tok)
@@ -101,7 +107,7 @@ func (s Store) lock(p string) (unlock func(), err error) {
 	// Name the holder, so a person can act: a holder that is stopped but alive
 	// (SIGSTOP, a debugger, a hung disk) keeps its lock until it dies, by design.
 	who := ""
-	b, _ := os.ReadFile(lp)
+	b := readSmall(lp)
 	if pid, h, ok := parseToken(string(b)); ok {
 		who = fmt.Sprintf(" by pid=%d host=%s", pid, h)
 	}
@@ -163,13 +169,20 @@ func tryHold(f *os.File, fp, lp, tok string) error {
 	if !errors.Is(err, os.ErrExist) {
 		return err
 	}
+	// Whatever holds the name must be a file this tool could have made. A
+	// directory (os.Remove below fails on a non-empty one) or a symlink was put
+	// there by someone else, and waiting lockWait for it to go away reported
+	// "lock held" for ever, with no holder to name.
+	if li, lerr := os.Lstat(lp); lerr == nil && !li.Mode().IsRegular() {
+		return fmt.Errorf("lease: the lock %s is %s, not a regular file this tool made: remove it by hand", named(lp), li.Mode().Type())
+	}
 	// lp exists and we hold the flock: only an old release can be inside.
 	// A lock of ours is removed when its holder is provably gone (this host, no
 	// such process), or, holding the flock of the CURRENT sidecar, when it is
 	// older than lockAbandon. A young one with a live pid stays: the flock alone
 	// cannot say the holder is dead, because a sidecar that was unlinked and
 	// recreated lets us take it while the holder lives.
-	b, _ := os.ReadFile(lp)
+	b := readSmall(lp)
 	//
 	// A `noflock:` lock file (its holder fell back, so it holds no OS lock) is
 	// judged as the fallback judges any O_EXCL lock: its pid dead on this host, or
@@ -263,7 +276,7 @@ func newToken() string {
 
 // unlockIfMine removes the lock file only while it still holds tok.
 func unlockIfMine(lp, tok string) {
-	if got, err := os.ReadFile(lp); err == nil && (string(got) == tok || string(got) == noflockOf(tok)) {
+	if got := readSmall(lp); string(got) == tok || string(got) == noflockOf(tok) {
 		os.Remove(lp)
 	}
 }
@@ -311,17 +324,34 @@ func (s Store) takeOver(p string, body []byte, l Lease, owner string, now time.T
 	if !cur.Takeable(now, s.Idle) {
 		return Lease{}, false, &Held{By: cur}
 	}
+	// Taken while its deadline had NOT passed: only its inactivity justified it,
+	// so say so -- to the holder, who finds out on its next agentsync call instead
+	// of at a refused push, and in a log anyone can read.
+	//
+	// ⛔ A TAKE-OVER THAT CANNOT BE RECORDED IS REFUSED, BEFORE THE LEASE MOVES. The
+	// record used to be best effort with no error to return, so a directory at
+	// takes.log.lock.flock, a directory at takes.log.1 or a lock held by someone
+	// else made the take-over succeed and leave no trace anywhere: the holder was
+	// never told and nobody could read that it happened. The log's lock is taken
+	// and its two files checked here, under the lease's lock, and held until the
+	// record is written.
+	var endLog func()
+	if !cur.Expired(now) {
+		if endLog, err = s.beginTake(); err != nil {
+			return Lease{}, false, err
+		}
+		defer endLog()
+	}
 	if err := s.rm(p); err != nil {
 		return Lease{}, false, err
 	}
 	if err := createExclusive(p, body); err != nil {
 		return Lease{}, false, err
 	}
-	if !cur.Expired(now) {
-		// Taken while its deadline had NOT passed: only its inactivity justified
-		// it, so say so -- to the holder, who finds out on its next agentsync call
-		// instead of at a refused push, and in a log anyone can read.
-		s.recordTake(cur, owner, now)
+	if endLog != nil {
+		if err := s.appendTake(cur, owner, now); err != nil {
+			return Lease{}, false, fmt.Errorf("the lease on %s was taken from %s, but the take could not be recorded (%w): claim it again, which is re-entrant", cur.Resource, cur.Owner, err)
+		}
 	}
 	return l, true, nil
 }
@@ -350,43 +380,217 @@ type Take struct {
 	To       string    `json:"to"`
 	At       time.Time `json:"at"`
 	IdleFor  string    `json:"idle_for"`
+	// Unnotified is why the former holder was NOT told its lease was taken, when
+	// that notice could not be left in its inbox. Empty when it was.
+	Unnotified string `json:"unnotified,omitempty"`
 }
 
 func (s Store) takesPath() string { return filepath.Join(s.Dir, "takes.log") }
 
-// recordTake is best effort by design: the lease has already changed hands, and
-// failing the claim because a note could not be written would put it back.
-func (s Store) recordTake(prev Lease, to string, now time.Time) {
+// noUnlock is what beginTake hands back beside an error.
+func noUnlock() {}
+
+// beginTake takes the take log's lock and checks what recordTake will write, so
+// that a take-over which could not be recorded is refused before the lease
+// moves. The caller releases the lock when the record is written.
+func (s Store) beginTake() (unlock func(), err error) {
+	unlock, err = s.lock(s.takesPath())
+	if err != nil {
+		// (Never a nil unlock beside an error: a caller that dropped its error check
+		// would die on the deferred call instead of failing an assertion.)
+		return noUnlock, fmt.Errorf("the take-over is refused because it could not be recorded: the lock on %s: %w", named(s.takesPath()), reason(err))
+	}
+	for _, p := range []string{s.takesPath(), s.takesPath() + ".1"} {
+		if li, lerr := os.Lstat(p); lerr == nil && !li.Mode().IsRegular() {
+			unlock()
+			return noUnlock, fmt.Errorf("%w: the take-over is refused because it could not be recorded: %s is not a regular file this tool made; remove it by hand", ErrUnread, named(p))
+		}
+	}
+	return unlock, nil
+}
+
+// recordTake is beginTake, appendTake and the unlock as one step, for a caller
+// that holds no lock of the log yet.
+func (s Store) recordTake(prev Lease, to string, now time.Time) error {
+	end, err := s.beginTake()
+	if err != nil {
+		return err
+	}
+	defer end()
+	return s.appendTake(prev, to, now)
+}
+
+// appendTake writes the notice and the record of a take-over, under the lock
+// beginTake took. Whatever it cannot do is returned: the notice failing is
+// written INTO the record (Unnotified), the record failing is the error.
+func (s Store) appendTake(prev Lease, to string, now time.Time) error {
 	idle := now.Sub(prev.LastActive()).Round(time.Second)
 	t := Take{Resource: prev.Resource, From: prev.Owner, To: to, At: now, IdleFor: idle.String()}
-	body, _ := json.Marshal(t) // a struct of strings and a time cannot fail to marshal
-	if f, err := os.OpenFile(s.takesPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-		f.Write(append(body, '\n'))
-		f.Close()
-	}
-	_, _ = s.Tell(prev.Resource, "agentsync", fmt.Sprintf(
+	// ⛔ THE NOTICE IS NOT AN ORDINARY MESSAGE. It is the only way the former
+	// holder learns it no longer holds the lease, so it may use the room that
+	// ordinary messages leave in the inbox (inboxReserve), and when even that is
+	// gone the failure is written into the take record -- it used to be dropped
+	// with `_, _ =`, and a holder with a full inbox kept publishing on a lease it
+	// had lost.
+	if _, err := s.tell(prev.Resource, "agentsync", fmt.Sprintf(
 		"your lease on %s was taken by %s at %s after %s with no activity from you (idle limit %s). "+
 			"Claim it again before you publish: agentsync claim %s",
-		prev.Resource, to, now.Format("15:04:05"), idle, s.Idle, prev.Resource))
+		prev.Resource, to, now.Format("15:04:05"), idle, s.Idle, prev.Resource), 0); err != nil {
+		t.Unnotified = err.Error()
+	}
+	body, _ := json.Marshal(t) // a struct of strings and a time cannot fail to marshal
+	// Under the log's own lock (beginTake), like the inbox: the size is read and
+	// the line is appended as one step, or sixteen takers all see room for one more.
+	// O_NONBLOCK: a FIFO at takes.log must not stop the take-over that is
+	// recording itself; O_NOFOLLOW: nor may a symlink there append outside the
+	// store. And the log has a ceiling equal to what Takes reads, so nothing this
+	// program writes is ever unreadable. A log that has reached the ceiling is
+	// MOVED ASIDE to takes.log.1 (replacing the one before it: the last TWO logs
+	// are kept, older records are discarded at the rotation that replaces them),
+	// not refused.
+	if li, lerr := os.Lstat(s.takesPath()); lerr == nil && li.Size()+int64(len(body))+1 > maxTakesFile {
+		rename := os.Rename
+		if s.rename != nil {
+			rename = s.rename
+		}
+		if err := rename(s.takesPath(), s.takesPath()+".1"); err != nil {
+			return fmt.Errorf("the log %s is full and could not be moved aside: %w", named(s.takesPath()), reason(err))
+		}
+	}
+	f, err := os.OpenFile(s.takesPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock|openNoFollow, 0o600)
+	if err != nil {
+		return fmt.Errorf("the record cannot be written to %s: %w", named(s.takesPath()), reason(err))
+	}
+	_, werr := f.Write(append(body, '\n'))
+	return errors.Join(werr, f.Close())
 }
 
 // Takes reads the take-over log, oldest first. A missing log is no takes.
+//
+// ⛔ ONLY THE LAST maxTakesRead BYTES ARE READ. The log is appended to by every
+// take-over and never truncated, in a directory every session writes, so
+// os.ReadFile read whatever size it had grown to -- or whatever anybody had made
+// it. recordTake never grows the log past that bound, so a log this program
+// wrote is read whole. A longer one was made by someone else: its oldest lines
+// are cut, and if what remains holds no line break at all the answer is an
+// ErrUnread naming the file -- never an empty list.
+//
+// The log rotated aside (takes.log.1) is read first, so a record is not hidden by
+// the rotation that moved it; only the last TWO logs exist.
 func (s Store) Takes() ([]Take, error) {
-	b, err := os.ReadFile(s.takesPath())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	out, _, err := s.TakesEvicted()
+	return out, err
+}
+
+// TakesEvicted is Takes that also says how many OLDER non-blank lines were never
+// parsed because of the line cap (maxTakeLines), as MessagesEvicted does for an
+// inbox: a log read whole in bytes is not read whole in records.
+func (s Store) TakesEvicted() (takes []Take, evicted int, err error) {
+	// Under the log's lock when the store exists (the lock makes a sidecar, so a
+	// missing directory is no takes, not something to create): a rotation between
+	// the two reads moved takes.log to takes.log.1 after .1 had been read, and one
+	// read then lacked a whole log.
+	if fi, serr := os.Stat(s.Dir); serr == nil && fi.IsDir() {
+		unlock, err := s.lock(s.takesPath())
+		defer unlock()
+		if err != nil {
+			return nil, 0, fmt.Errorf("the take log %s cannot be read: %w", named(s.takesPath()), reason(err))
+		}
 	}
+	var out []Take
+	for _, p := range []string{s.takesPath() + ".1", s.takesPath()} {
+		b, err := readTail(p, maxTakesRead)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		// At most maxTakeLines lines of each log are parsed, the newest: `{}`
+		// lines unmarshal fine, so a log of them cost 699,357 allocations a read.
+		lines, older := tailLines(b, maxTakeLines)
+		evicted += older
+		for _, line := range lines {
+			var t Take
+			if json.Unmarshal(line, &t) == nil {
+				out = append(out, t)
+			}
+		}
+	}
+	if len(out) > maxTakeLines {
+		evicted += len(out) - maxTakeLines
+		out = out[len(out)-maxTakeLines:]
+	}
+	return out, evicted, nil
+}
+
+// maxTakesRead bounds what Takes reads from takes.log.
+const maxTakesRead = 1 << 20
+
+// maxTakesFile is the size recordTake never lets the log pass. It IS the
+// reader's bound: a bound on the reader is a bound on its writer too, so a log
+// this program wrote is always read whole IN BYTES (TestATakeAtTheBoundIsReadBack).
+// It is not read whole in RECORDS: a megabyte holds more lines than maxTakeLines,
+// and the older ones are counted, not parsed (TakesEvicted says how many).
+const maxTakesFile = maxTakesRead
+
+// readTail reads the last limit bytes of the regular file at p, without ever
+// blocking on it. When it had to cut, the first line is dropped: it begins
+// part way through a record and would parse as nothing (or as the wrong thing).
+func readTail(p string, limit int64) ([]byte, error) {
+	// ⛔ openNoFollow, as the writers of these files have it (recordTake, the
+	// message log): a reader that follows a link the writer refuses reads
+	// whatever the link names -- another file's bytes -- as this log.
+	f, err := os.OpenFile(p, os.O_RDONLY|openNonBlock|openNoFollow, 0)
 	if err != nil {
 		return nil, err
 	}
-	var out []Take
-	for _, line := range splitLines(b) {
-		var t Take
-		if json.Unmarshal(line, &t) == nil {
-			out = append(out, t)
+	defer f.Close()
+	return tailOf(f, p, limit)
+}
+
+// tailOf is readTail on a file already open: the stat and the read are the
+// package's seams (statOpen, readAll), and a section reader needs no Seek.
+func tailOf(f *os.File, p string, limit int64) ([]byte, error) {
+	info, err := statOpen(f)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("lease: %s is %s, not a regular file", named(p), info.Mode().Type())
+	}
+	cut := info.Size() > limit
+	start := int64(0)
+	if cut {
+		start = info.Size() - limit
+	}
+	b, err := readAll(io.NewSectionReader(f, start, limit))
+	if err != nil {
+		return nil, err
+	}
+	if cut {
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			b = b[i+1:]
+		} else {
+			// ⛔ AN UNREAD ANSWER IS NOT AN EMPTY ONE. Returning nothing here made
+			// a log whose last limit bytes hold no line break read exactly as a
+			// missing log, "no take-over was ever recorded".
+			return nil, fmt.Errorf("%w: the last %d bytes of %s hold no line break, so no record in them can be told apart", ErrUnread, limit, named(p))
 		}
 	}
-	return out, nil
+	return b, nil
+}
+
+// readSmall is a lock file's content, or nil when there is none to give: the
+// file is absent, unreadable, past 512 bytes (a token is a few dozen), or not a
+// regular file. It does NOT say which of those it was, and the callers treat
+// them alike on purpose -- as "not provably ours": unlockIfMine then leaves the
+// lock where it is, which is a lock somebody may still hold, not one this tool
+// may remove.
+func readSmall(p string) []byte {
+	// readAtMost returns no bytes with an error, so the error needs no branch.
+	b, _ := readAtMost(p, 512)
+	return b
 }
 
 func splitLines(b []byte) [][]byte {

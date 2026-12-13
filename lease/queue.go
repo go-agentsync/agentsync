@@ -81,15 +81,35 @@ const maxQueueFile = 64 << 10
 // readQueueStrict is readQueue without the leniency: a corrupt file is an
 // error, so a caller that REPORTS can tell it from an empty queue.
 func (s Store) readQueueStrict(qp string, limit int64) ([]Waiter, error) {
-	b, err := os.ReadFile(qp)
+	// ⛔ BOUNDED AND OPENED NON-BLOCKING, whatever the caller's limit. os.ReadFile
+	// reads a whole file of any size into memory and blocks on a FIFO, and the
+	// claim path (limit 0) read EVERY queue file in a directory every session
+	// writes: one big file, or one `mkfifo x.queue`, froze or exhausted each
+	// claim on the machine. maxQueueFile is also what writeQueue refuses to
+	// exceed, so the reader's bound is the writer's.
+	if limit <= 0 || limit > maxQueueFile {
+		limit = maxQueueFile
+	}
+	b, err := readAtMost(qp, limit)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
+	if errors.Is(err, ErrOversize) {
+		// NOT errCorruptQueue: a torn queue is counted empty so it cannot wedge the
+		// resource, but a file of this size may be a valid line that an older,
+		// unbounded writer produced, and counting it empty hands the next Wait
+		// position 0 and then replaces the file with one waiter -- a line destroyed
+		// without a word on the first run of this version. Refused by name instead.
+		return nil, fmt.Errorf("%w: %s holds more than %d bytes, which no queue written by this version reaches (an older version wrote it?): inspect it, then remove it by hand", ErrOversize, named(qp), limit)
 	}
-	if limit > 0 && int64(len(b)) > limit {
-		return nil, fmt.Errorf("%w: over %d bytes", errCorruptQueue, limit)
+	if err != nil {
+		if !errors.Is(err, ErrUnread) {
+			// Not a regular file (a directory, a FIFO): refused, never waited on,
+			// and an ERROR, not an empty line -- a line that cannot be read must
+			// not hand the lease to whoever asks first.
+			return nil, fmt.Errorf("%w: %v", ErrUnread, err)
+		}
+		return nil, err
 	}
 	var ws []Waiter
 	if err := json.Unmarshal(b, &ws); err != nil {
@@ -107,6 +127,12 @@ func (s Store) writeQueue(qp string, ws []Waiter) error {
 		return nil
 	}
 	body, _ := json.MarshalIndent(ws, "", "  ") // strings and times cannot fail to marshal
+	// The reader's bound is the writer's: a queue this tool could not read back
+	// is one every claim then counts as empty (readQueue), so the line it was
+	// holding would silently vanish.
+	if int64(len(body)) > maxQueueFile {
+		return fmt.Errorf("the line for %s would be %d bytes, past the %d every reader accepts", Display(filepath.Base(qp)), len(body), maxQueueFile)
+	}
 	// ⛔ A PRIVATE temporary name. A fixed one is shared by any two writers the
 	// lock fails to separate (a lock taken as stale from a stalled holder), and
 	// the second rename then finds nothing: review of #53 lost 24 of 24
@@ -208,11 +234,18 @@ func (s Store) place(resource, owner string, until, now time.Time) error {
 // is rare.
 func (s Store) Leave(resource, owner string) error {
 	own := s.queuePath(resource)
+	// Asked first, before anything is changed: a queue file that was refused may
+	// be this owner's place under another spelling, and Leave must not report
+	// success having left only part of it.
+	others, err := s.otherQueues(own, Normalize(resource))
+	if err != nil {
+		return err
+	}
 	if err := s.leaveIn(own, owner); err != nil {
 		return err
 	}
 	key := Normalize(resource)
-	for qp, ws := range s.otherQueues(own) {
+	for qp, ws := range others {
 		for _, w := range ws {
 			if w.Owner != owner || w.Resource == "" {
 				continue
@@ -289,8 +322,9 @@ func ahead(ws []Waiter, owner string) []Waiter {
 // (review of #53) -- the spelling collision of 2026-11-22, back through the
 // queue.
 //
-// The resource's OWN queue must be readable; another one that cannot be read
-// is skipped, as overlapping skips a torn lease.
+// The resource's OWN queue must be readable; another one that is torn is
+// skipped, as overlapping skips a torn lease, but one REFUSED (oversize, not a
+// regular file) fails the call: skipping it would read "nobody waits".
 //
 // ⛔ A waiter for ANOTHER resource counts only while it could be granted that
 // resource now (review of #53, found by both reviewers): a session waiting for
@@ -355,8 +389,8 @@ func orgWaiterBlocks(w Waiter, key string, now time.Time) bool {
 }
 
 // merged is resource's own queue, which must be readable, plus the waiters of
-// every other queue whose resource overlaps it; another queue that cannot be
-// read is skipped, as overlapping skips a torn lease.
+// every other queue whose resource overlaps it; another queue that is torn is
+// skipped, one that is refused fails the call.
 func (s Store) merged(resource string) ([]Waiter, error) {
 	own := s.queuePath(resource)
 	merged, err := s.readQueue(own)
@@ -364,7 +398,11 @@ func (s Store) merged(resource string) ([]Waiter, error) {
 		return nil, err
 	}
 	key := Normalize(resource)
-	for _, ws := range s.otherQueues(own) {
+	others, err := s.otherQueues(own, key)
+	if err != nil {
+		return nil, err
+	}
+	for _, ws := range others {
 		for _, w := range ws {
 			if w.Resource != "" && overlaps(Normalize(w.Resource), key) {
 				merged = append(merged, w)
@@ -378,7 +416,14 @@ func (s Store) merged(resource string) ([]Waiter, error) {
 // lease of another session holds it, under its name or an overlapping one.
 func (s Store) grantable(w Waiter, now time.Time) bool {
 	p := s.path(w.Resource)
-	if cur, err := s.read(p); err == nil && cur.Owner != w.Owner && !cur.Takeable(now, s.Idle) {
+	cur, rerr := s.read(p)
+	if rerr == nil && cur.Owner != w.Owner && !cur.Takeable(now, s.Idle) {
+		return false
+	}
+	// ⛔ overlapping skips the file at p itself, so it cannot be the one to say
+	// that file is unread: without this line a waiter's own lease file that
+	// nobody could read counted as free, and the waiter was granted over it.
+	if errors.Is(rerr, ErrUnread) {
 		return false
 	}
 	// A file this tool declined to read is NOT a resource nobody holds, so it is
@@ -394,16 +439,41 @@ func (s Store) grantable(w Waiter, now time.Time) bool {
 // This is the lenient reader the claim path uses: it must never wedge a
 // resource, so a directory or file it cannot read counts as no line. Anything
 // that REPORTS lines must use ReadLines instead.
-func (s Store) otherQueues(skip string) map[string][]Waiter {
-	out, _, _ := s.scanQueues(skip, 0)
-	return out
+//
+// ⛔ BUT A QUEUE FILE IT WAS REFUSED (oversize, a FIFO, unreadable) IS AN ERROR,
+// not "no line". Its resource cannot be read, and the file name is lossy
+// (slash and underscore are one), so nobody can say it does NOT overlap the
+// caller's: skipping it let 601 waiters under go-x/tool read as "nobody waits"
+// for tool, and the next claim was granted over them. A torn file is still no
+// line (it was READ, and held no queue); a refused one stops the claim, by name.
+//
+// key is the normalised resource the caller asks about: a refused file whose
+// name cannot be about it is not an error for THIS resource (fileMayConcern).
+func (s Store) otherQueues(skip, key string) (map[string][]Waiter, error) {
+	out, _, refused, derr := s.scanQueues(skip, key, 0)
+	if refused != nil {
+		return out, refused
+	}
+	// ⛔ A directory that could not be LISTED is not "no queues": a waiter in it
+	// would be invisible. A directory that is not there at all is no queues.
+	if derr != nil && !errors.Is(derr, os.ErrNotExist) {
+		return out, fmt.Errorf("%w: the store %s cannot be listed: %w", ErrUnread, named(s.Dir), reason(derr))
+	}
+	return out, nil
 }
 
 // scanQueues reads every queue file except skip. It returns the directory read
 // error and the number of queue files it could not read or parse, rather than
 // dropping them; the files it could read are returned either way. limit > 0
 // counts a larger file as unread.
-func (s Store) scanQueues(skip string, limit int64) (out map[string][]Waiter, unread int, err error) {
+//
+// refused is the first file this tool declined to read (ErrUnread, which
+// includes ErrOversize), as opposed to one it read and found torn.
+//
+// key scopes refused: a file whose NAME cannot be about key (fileMayConcern) is
+// counted in unread but does not make the call refuse, so one stray unreadable
+// queue no longer stops every claim on the machine. An empty key concerns all.
+func (s Store) scanQueues(skip, key string, limit int64) (out map[string][]Waiter, unread int, refused, err error) {
 	out = map[string][]Waiter{}
 	entries, err := os.ReadDir(s.Dir)
 	for _, e := range entries {
@@ -414,13 +484,16 @@ func (s Store) scanQueues(skip string, limit int64) (out map[string][]Waiter, un
 		ws, rerr := s.readQueueStrict(qp, limit)
 		if rerr != nil {
 			unread++
+			if refused == nil && errors.Is(rerr, ErrUnread) && s.fileMayConcern(e.Name(), key) {
+				refused = rerr
+			}
 			continue
 		}
 		if len(ws) > 0 {
 			out[qp] = ws
 		}
 	}
-	return out, unread, err
+	return out, unread, refused, err
 }
 
 // earliestPerOwner sorts by arrival and keeps each owner once, at its earliest
@@ -459,7 +532,7 @@ func (s Store) Lines() map[string][]Waiter {
 func (s Store) ReadLines() (lines map[string][]Waiter, unread int, err error) {
 	lines = map[string][]Waiter{}
 	now := s.now()
-	qs, unread, err := s.scanQueues("", maxQueueFile)
+	qs, unread, _, err := s.scanQueues("", "", maxQueueFile)
 	for _, ws := range qs {
 		if l := live(ws, now); len(l) > 0 && l[0].Resource != "" {
 			lines[l[0].Resource] = l

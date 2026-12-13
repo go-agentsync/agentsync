@@ -1,12 +1,15 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/go-agentsync/agentsync/lease"
 )
 
 // Memories that nothing points at.
@@ -31,10 +34,18 @@ import (
 var linkRE = regexp.MustCompile(`\(([a-z0-9._-]+\.md)\)|\[\[([a-z0-9._-]+)\]\]`)
 
 // linksIn returns every memory named by one file.
-func linksIn(path string) []string {
-	b, err := os.ReadFile(path)
+//
+// ⛔ Read through lease.ReadIndexFile: os.ReadFile on a FIFO at MEMORY.md never
+// returned, and held a file of any size. A file that is not there names nothing
+// (nil, nil); one that is there and REFUSED is an error naming it -- a scan that
+// could not read reported "no links", i.e. every memory an orphan.
+func linksIn(path string) ([]string, error) {
+	b, err := lease.ReadIndexFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var out []string
 	for _, m := range linkRE.FindAllStringSubmatch(string(b), -1) {
@@ -45,7 +56,7 @@ func linksIn(path string) []string {
 			out = append(out, m[2]+".md")
 		}
 	}
-	return out
+	return out, nil
 }
 
 // memoriesIn lists the memory files beside an index. MEMORY.md is the index
@@ -75,9 +86,12 @@ func memoriesIn(dir string) (map[string]bool, error) {
 // their index rows back, which undoes the only compaction that keeps MEMORY.md
 // short enough to be read. Two answers to one question is how the index grew
 // past its read limit.
-func reachableFrom(index, dir string, all map[string]bool) map[string]bool {
+func reachableFrom(index, dir string, all map[string]bool) (map[string]bool, error) {
 	reached := map[string]bool{}
-	frontier := linksIn(index)
+	frontier, err := linksIn(index)
+	if err != nil {
+		return nil, err
+	}
 	for len(frontier) > 0 {
 		var next []string
 		for _, n := range frontier {
@@ -85,11 +99,15 @@ func reachableFrom(index, dir string, all map[string]bool) map[string]bool {
 				continue
 			}
 			reached[n] = true
-			next = append(next, linksIn(filepath.Join(dir, n))...)
+			more, err := linksIn(filepath.Join(dir, n))
+			if err != nil {
+				return nil, err
+			}
+			next = append(next, more...)
 		}
 		frontier = next
 	}
-	return reached
+	return reached, nil
 }
 
 // orphansIndex is a variable so a test can make memoryIndex answer "" -- which
@@ -111,7 +129,10 @@ func orphans(args []string) error {
 	if err != nil {
 		return err
 	}
-	reached := reachableFrom(index, dir, all)
+	reached, err := reachableFrom(index, dir, all)
+	if err != nil {
+		return err
+	}
 
 	var lost []string
 	for n := range all {
@@ -123,7 +144,7 @@ func orphans(args []string) error {
 
 	fmt.Printf("%d memories, %d reachable, %d unreachable\n", len(all), len(reached), len(lost))
 	for _, n := range lost {
-		fmt.Printf("  %s\n", strings.TrimSuffix(n, ".md"))
+		fmt.Printf("  %s\n", lease.Display(strings.TrimSuffix(n, ".md")))
 	}
 	if len(lost) > 0 {
 		// Not an error: this is a report, and a caller scripting it wants the

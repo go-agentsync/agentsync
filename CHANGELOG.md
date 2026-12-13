@@ -2,6 +2,97 @@
 
 ## Unreleased
 
+- ⛔ **Round 5 of the review of #70.**
+  - `mem-verify` no longer rewrites the index when the walk that decides
+    reachability cannot read one of the memories: `reachedVia` returns an error
+    and `mem-verify` refuses, naming it, instead of reading "not reached" and
+    re-inserting rows (measured: one unreadable link source took `MEMORY.md`
+    from 95 to 134 bytes).
+  - `claims` reports the count of queue files `ReadLines` could not read, on a
+    line of its own, and exits 1 (it used to call `Lines()`, which discards the
+    count, so a short list looked complete). This corrects the v0.19.0 note
+    below: `Lines()` still drops the count, and `claims` no longer uses it.
+  - The README no longer says wasip1 lacks `O_NOFOLLOW`; windows, js/wasm and
+    plan9 do.
+  - One unreadable `*.queue` or `*.lease` no longer refuses every resource, and
+    so no longer makes the publish gate refuse every publish on the machine: a
+    file's refusal now applies only to the resources its name may be about (the
+    name is lossy, so the test is conservative: equal, or a prefix or suffix at
+    a `-` boundary, or a name too long to tell).
+  - `Takes` opens `takes.log` with `O_NOFOLLOW` like its writers do.
+  - `Messages` still returns one count; the new `MessagesEvicted` returns the
+    lines never read (older than the newest 1024) apart from the ones dropped.
+    `claims` and `messages` print the evicted count, and say that no `--max-age`
+    brings them back.
+  - The hook payload read by `gate` and `gate --post` is bounded at 16 MiB; a
+    longer one is "could not read" (allowed, as before).
+  - `tell` prints the resource name through `lease.Display`.
+  - The allocation tests for the line cap and the text filter compare against
+    the guard lifted, in the same binary, instead of a bare `> 100`.
+
+- ⛔ **Round 4 of the review of #70.**
+  - `mem-fold` and `orphans` read and write the index through
+    `lease.ReadIndexFile` / `WriteIndexFile`: a FIFO at `MEMORY.md` is refused
+    by name instead of blocking, and an unreadable file is an error, not "no
+    links" (which made every memory an orphan).
+  - `mem-verify` refuses a record whose index is not this directory's own, or
+    whose name `mem-add` would not accept, before it reads or writes anything.
+  - `mem-add` checks that the session's record file would still fit BEFORE it
+    writes the index line.
+  - `Takes` and `Messages` parse at most the newest 4096 / 1024 lines (older
+    ones are counted as dropped); a claim prints at most 20 messages, 400 bytes
+    each, 16 KiB in all. `takes.log` is created 0600 and `Takes` reads under its
+    lock.
+  - Index and record files are opened with `O_NOFOLLOW`, so a link swapped in
+    after the Lstat is refused by the open; wasip1 uses `O_NOFOLLOW`.
+  - The gate says "could not tell who holds" when the claims directory exists
+    but cannot be read.
+
+- ⛔ **A bound on a reader is a bound on its writer, and an unread answer is
+  not an empty one.**
+  - New exported API: `Store.Inventory` (the leases read and the files that
+    could not be, named), `lease.DisplayText`, `lease.MaxMessageText` (8 KiB)
+    and `lease.ReadMessageFile`.
+  - `claims` prints `UNREAD <file>` and "no readable lease holds it (N unread)"
+    where it used to say "nobody holds it"; `tell` lists the unread files
+    instead of saying NOBODY.
+  - `takes.log` had no bound at all: `Takes` read it whole with `os.ReadFile`
+    and `recordTake` appended with no size check. `Takes` now reads only the
+    last 1 MiB, the writer never grows the log past that, and a test writes a
+    record that exactly fits and reads it back. `Takes` returns an error naming
+    the file, not an empty list, when the tail it reads holds no line break.
+  - `tell -f <FIFO>` hung inside the command, and `-f <huge file>` was read into
+    memory before being refused. It opens without blocking, refuses non-regular
+    files by name, and reads at most 16 KiB plus one byte.
+  - **Inbox (a bound ADDED; v0.21.0 had none).** v0.21.0 read the inbox with
+    a line scanner and had no ceiling on its size. It now has one, 1 MiB, held
+    under the inbox's own lock so the room check and the append are one step.
+    An ordinary `tell` stops 16 KiB short of it, so the take-over notice can
+    still land; when even that is full, the take record carries an `unnotified`
+    field with the reason. The inbox is opened with `O_NOFOLLOW` and
+    `O_NONBLOCK`, and `messages` counts a line whose `"text"` member is not a
+    string as dropped without parsing it.
+  - **`takes.log` (a bound ADDED; v0.21.0 had none).** The log has a 1 MiB
+    ceiling, equal to what `takes` reads, written under its own lock and opened
+    with `O_NOFOLLOW` and `O_NONBLOCK`. At the ceiling it is moved to
+    `takes.log.1`; only the last two logs are kept, and `takes` reads both. A
+    take-over whose record cannot be written (the log's lock, a directory at
+    `takes.log` or `takes.log.1`) is refused before the lease moves.
+  - **Queue.** A queue file past 64 KiB that still parsed (an older version
+    wrote it unbounded) was read as empty by `wait`, which then replaced it with
+    one waiter. It is now refused by name, and left untouched.
+  - **Session record file** (`sessions/<owner>.json`): read with a 1 MiB bound
+    and without blocking on a FIFO, written through a temporary of an
+    unpredictable name and renamed, so a link planted at `<owner>.json.tmp`
+    overwrote nothing. A 64 MiB record used to cost 67,122,656 bytes.
+  - **Lock files.** A directory at `.lock.flock`, a non-empty directory at
+    `.lock`, or a dangling link at either was a bare error, a wait of the whole
+    lock timeout reported as "lock held", or a file created outside the store.
+    Each is now a named error, and the sidecar is opened with `O_NOFOLLOW`.
+  - Not covered: the other `os.ReadFile` and `os.WriteFile` calls in `fold`,
+    `orphans` and `mem-add`, which act on index files the user names with
+    `--index`.
+
 ## v0.21.0 - 2026-12-13
 
 - CI: `vulngate`'s flags are spelled with two dashes (`--go`) at both call sites,

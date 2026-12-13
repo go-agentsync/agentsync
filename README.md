@@ -45,7 +45,8 @@ holder and expiry) or when nobody does ("claim it first" — an expired claim is
 no claim). It allows when this session holds it, an organisation claim covering
 the repository counting. The session is `AGENTSYNC_OWNER`, else the payload's
 `session_id`, else `CLAUDE_CODE_SESSION_ID` — the identity `claim` writes under.
-A refusal is not a verdict: an unreadable payload, claims directory or remote,
+A refusal is not a verdict: an unreadable payload (one over 16 MiB is unread),
+claims directory or remote,
 an unknown session, or `ghrelease backfill` all allow, and say so on stderr.
 A gated program counts where it is the COMMAND (first word after assignments and
 wrappers such as `sudo`, `timeout`, `xargs`, `nice`, `env`), or inside `bash -c`,
@@ -491,6 +492,59 @@ proves nothing about a file that was never written through this tool:
   `MaxNoteLen` promises
   — the same gap this section's own heading warns about, still open,
   tracked with the display-bounds follow-up rather than claimed as fixed here.
+- **Every shared file has a reader bound and the same writer bound.**
+  `lease.MaxMessageText` is 8 KiB: `tell` refuses more, and `lease.DisplayText`
+  prints any accepted message whole, even when every byte escapes to six (a test
+  names it); its ceiling is six bytes per accepted byte.
+  - **Inbox.** At most 1 MiB, held under the inbox's own lock: the room check
+    and the append are one step, so concurrent `tell`s cannot overshoot (a test
+    runs 32 at once against room for 4). An ordinary `tell` stops 16 KiB short
+    of 1 MiB; that reserve is for the one message nobody may be refused, the
+    notice to a holder whose lease was taken over. If even the reserve is full
+    the take is still recorded, and its `takes.log` line carries an
+    `unnotified` field saying why the holder was not told.
+  - **`takes.log`.** At most 1 MiB, equal to what `takes` reads. A record that
+    would pass it moves the full log to `takes.log.1` and starts a new log.
+    **Only the last two logs are kept**: the next rotation replaces
+    `takes.log.1`, and the records in it are then gone (a test holds this at the
+    second rotation). `takes` reads both files. A take-over whose record cannot
+    be written (the log's lock cannot be taken, or `takes.log` or `takes.log.1`
+    is not a regular file) is refused, naming the file, before the lease moves.
+  - **Queue.** At most 64 KiB. A queue file past that (an older version wrote
+    it without a bound), or one that is not a regular file, is refused by name
+    by `wait`, `leave` and `claim` for the resources its name MAY be about
+    (file names are lossy, so that is the same name, a prefix or suffix of it at
+    a `-`, or a name too long to tell) -- and left as it is: inspect it and
+    remove it by hand. A file whose name cannot concern the resource asked for
+    is counted in `claims` but does not stop `wait`, `claim` or the publish gate
+    for that resource.
+    `claims` lists what it could read, then says `UNREAD   N queue file(s) could
+    not be read` on a line of its own and exits 1: the list is never silently
+    short. A torn queue is still read as empty.
+  - **Session record file** (`sessions/<owner>.json`, used by `mem-add` and
+    `mem-verify`). At most 1 MiB for both reader and writer, read without
+    blocking, and replaced atomically through a temporary of an unpredictable
+    name: a FIFO is refused by name, and a link planted at `<owner>.json.tmp`
+    is not written through.
+  - **Lock files.** `<name>.lock` and `<name>.lock.flock` must be regular files
+    this tool made. A directory or a link at either name is a named error
+    ("remove it by hand"), not a wait; the sidecar is opened with `O_NOFOLLOW`
+    where the platform has it (darwin, linux, the BSDs, solaris, illumos, aix
+    and wasip1), so a dangling link cannot make the tool create its target
+    outside the store. The inbox and `takes.log` are opened the same way, and
+    `takes` reads `takes.log` through the same open. **On Windows, js/wasm and
+    plan9 that flag does not exist (`lease/nofollow_other.go`) and a link at the
+    final name is followed: there the protection is only the regular-file check
+    made before the write and the permissions of the store's directory.**
+  - **`tell -f <file>`** opens without blocking, refuses anything that is not a
+    regular file by name (a FIFO no longer hangs the command), and reads at
+    most 16 KiB plus one byte of any file, refusing it when there was more.
+- **An unreadable answer is never an empty one.** `Store.Inventory` returns
+  the leases it read *and* the files it could not; `claims` prints `UNREAD
+  <file>` for each and says "no readable lease holds it (N unread)" instead of
+  "nobody holds it", and `tell` lists them instead of saying NOBODY. `Takes`
+  returns an error naming `takes.log` when its last 1 MiB holds no line break,
+  not an empty list.
 
 ## `.` is the worst resource name there is
 

@@ -108,7 +108,9 @@ func tell(args []string) error {
 		if text != "" {
 			return errors.New("-f and inline text are two ways to say the same thing: pass one")
 		}
-		b, err := os.ReadFile(*file)
+		// ⛔ Not os.ReadFile: a FIFO at this path would block the open inside the
+		// command, and a huge file would be held in memory before Tell refuses it.
+		b, err := lease.ReadMessageFile(*file)
 		if err != nil {
 			return fmt.Errorf("reading the message from %s: %w", *file, err)
 		}
@@ -173,7 +175,7 @@ func tell(args []string) error {
 	if ls, err := s.List(); err == nil && !knownResource(ls, resource) && sessionIDLike.MatchString(resource) {
 		return fmt.Errorf("%s is a session id, not a resource: a message left on it reaches nobody%s.\n"+
 			"Leave it on a repository that session holds -- `agentsync claims` names them -- and say who it is for in the text.\n%s",
-			resource, holdsWhat(ls, resource), tellUsage)
+			lease.Display(resource), holdsWhat(ls, resource), tellUsage)
 	}
 
 	if _, err := s.Tell(resource, owner(), text); err != nil {
@@ -186,20 +188,29 @@ func tell(args []string) error {
 	fmt.Printf("stored   %s\n", oneLine(text))
 
 	// Who it reached, said plainly either way.
-	ls, err := s.List()
+	ls, unread, err := s.Inventory()
 	if err != nil {
-		fmt.Printf("told     %s (who holds it could not be read: %v)\n", resource, err)
+		fmt.Printf("told     %s (who holds it could not be read: %v)\n", lease.Display(resource), lease.Display(err.Error()))
 		return nil
 	}
 	now := time.Now()
 	for _, l := range ls {
 		if l.Resource == resource && !l.Expired(now) {
 			fmt.Printf("told     %s — %s holds it until %s and will see this on their next claim or release\n",
-				resource, short(l.Owner), l.Expires.Format("15:04:05"))
+				lease.Display(resource), short(l.Owner), l.Expires.Format("15:04:05"))
 			return nil
 		}
 	}
-	fmt.Printf("told     %s — NOBODY holds it right now, so this waits for whoever claims it next\n", resource)
+	// ⛔ Unread is not absent: List skips a lease file it could not read, so
+	// "NOBODY" would be a verdict about files nobody looked at.
+	if len(unread) > 0 {
+		fmt.Printf("told     %s — no READABLE lease holds it, but %d lease file(s) could not be read, so someone may:\n", lease.Display(resource), len(unread))
+		for _, u := range unread {
+			fmt.Printf("         unread: %s\n", lease.Display(u.Error()))
+		}
+		return nil
+	}
+	fmt.Printf("told     %s — NOBODY holds it right now, so this waits for whoever claims it next\n", lease.Display(resource))
 	return nil
 }
 
@@ -263,12 +274,12 @@ func messages(args []string) error {
 	}
 	resource := rest[0]
 
-	live, dropped, err := store().Messages(resource, *maxAge)
+	live, dropped, evicted, err := store().MessagesEvicted(resource, *maxAge)
 	if err != nil {
 		return err
 	}
-	if len(live) == 0 && dropped == 0 {
-		fmt.Printf("nothing has been said about %s\n", resource)
+	if len(live) == 0 && dropped == 0 && evicted == 0 {
+		fmt.Printf("nothing has been said about %s\n", lease.Display(resource))
 		return nil
 	}
 	for _, m := range live {
@@ -276,6 +287,9 @@ func messages(args []string) error {
 	}
 	if dropped > 0 {
 		fmt.Fprintf(os.Stderr, "%d older or unreadable message(s) not shown; --max-age 0 for all\n", dropped)
+	}
+	if evicted > 0 {
+		fmt.Fprintf(os.Stderr, "%d older message line(s) were not read at all: only the newest are, and --max-age does not bring them back; forget clears the inbox\n", evicted)
 	}
 	return nil
 }
@@ -295,13 +309,22 @@ func forget(args []string) error {
 		return errors.New("usage: agentsync forget <resource>")
 	}
 	resource := fs.Arg(0)
-	live, _, err := store().Messages(resource, 0)
-	if err != nil {
-		return err
+	live, _, rerr := store().Messages(resource, 0)
+	// ⛔ Two kinds of read error. An inbox that is OVERSIZE or not a regular
+	// file is a thing no reader will ever accept and this tool never wrote, so it
+	// is exactly the one to clear; refusing would leave it unreadable for good.
+	// Any other (a permission bit, a vanished mount) says nothing about what is
+	// inside, so nothing is removed that was not looked at.
+	if rerr != nil && errors.Is(rerr, lease.ErrUnread) && !errors.Is(rerr, lease.ErrOversize) {
+		return rerr
 	}
 	if err := store().Forget(resource); err != nil {
 		return err
 	}
-	fmt.Printf("forgot   %d message(s) about %s\n", len(live), resource)
+	if rerr != nil {
+		fmt.Printf("forgot   %s (its messages could not be counted: %s)\n", lease.Display(resource), lease.Display(rerr.Error()))
+		return nil
+	}
+	fmt.Printf("forgot   %d message(s) about %s\n", len(live), lease.Display(resource))
 	return nil
 }

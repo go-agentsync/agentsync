@@ -100,14 +100,26 @@ func TestATornLeaseIsNotAHolderAtTheGate(t *testing.T) {
 func TestALeaseTheGateDidNotReadRefuses(t *testing.T) {
 	env, s := gateFixture(t)
 	body := `{"resource":"go-numerics/optimize","owner":"` + them + `","expires":"2099-01-01T00:00:00Z"}` + strings.Repeat(" ", 64<<10)
-	if err := os.WriteFile(filepath.Join(s.Dir, "unread.lease"), []byte(body), 0o600); err != nil {
+	// ⛔ The control comes first and is the other half of the property: a file
+	// whose name cannot be about this resource must NOT refuse a publish of it.
+	// One stray 64 KiB file used to refuse every publish on the machine.
+	if _, err := s.Acquire("go-numerics/optimize", me, "", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dir, "stranger.lease"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if denied, reason, _ := ask(env, payload(t, me, "/", "ghmerge go-numerics/optimize 62")); denied {
+		t.Fatalf("an unread lease whose name cannot be this resource's refused it: %q", reason)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dir, "go-numerics-optimize-unread.lease"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	denied, reason, _ := ask(env, payload(t, me, "/", "ghmerge go-numerics/optimize 62"))
 	if !denied {
 		t.Fatalf("the gate waved a publish through over a file it never read: %q", reason)
 	}
-	if !strings.Contains(reason, "unread.lease") {
+	if !strings.Contains(reason, "go-numerics-optimize-unread.lease") {
 		t.Errorf("the refusal must name the file, since removing it is the only way out: %q", reason)
 	}
 }
