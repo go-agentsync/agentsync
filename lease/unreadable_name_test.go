@@ -37,6 +37,25 @@ func assertRefusalIsReadable(t *testing.T, dir, msg string) {
 	}
 }
 
+// writeHostile puts the fixture in dir, or skips the subtest. A file system
+// that forbids bytes 1-31 in a name cannot host this fixture at all (Windows
+// does forbid them), and that is a property of the file system, not a defect in
+// the code under test. The control write beside dir keeps a directory that is
+// broken for some other reason from passing as "this name is forbidden here":
+// it goes next to dir, never inside it, because every file inside is a lease
+// Covering would then read.
+func writeHostile(t *testing.T, dir string, b []byte) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(filepath.Dir(dir), "control"), []byte("{}"), 0o600); err != nil {
+		t.Fatalf("a plain name cannot be written here either, so nothing about the hostile one is measured: %v", err)
+	}
+	p := filepath.Join(dir, hostileName)
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Skipf("this file system cannot hold a name carrying control bytes: %v", err)
+	}
+	return p
+}
+
 // TestAnUnreadableLeaseCannotWriteTheRefusalThatNamesIt holds the sink the
 // whole gate depends on.
 //
@@ -52,10 +71,7 @@ func TestAnUnreadableLeaseCannotWriteTheRefusalThatNamesIt(t *testing.T) {
 	// permission bit is neither.
 	t.Run("oversize", func(t *testing.T) {
 		s := store(t, time.Unix(1000, 0))
-		p := filepath.Join(s.Dir, hostileName)
-		if err := os.WriteFile(p, make([]byte, MaxLeaseFile+1), 0o600); err != nil {
-			t.Fatalf("write: %v", err)
-		}
+		writeHostile(t, s.Dir, make([]byte, MaxLeaseFile+1))
 		_, err := s.Covering("o/r")
 		if err == nil {
 			t.Fatal("a lease too large to read was reported as nothing at all")
@@ -68,10 +84,7 @@ func TestAnUnreadableLeaseCannotWriteTheRefusalThatNamesIt(t *testing.T) {
 	// reached the refusal through an error message nobody formatted.
 	t.Run("unopenable", func(t *testing.T) {
 		s := store(t, time.Unix(1000, 0))
-		p := filepath.Join(s.Dir, hostileName)
-		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
-			t.Fatalf("write: %v", err)
-		}
+		p := writeHostile(t, s.Dir, []byte("{}"))
 		if err := os.Chmod(p, 0); err != nil {
 			t.Skipf("no permission bits here: %v", err)
 		}

@@ -484,10 +484,11 @@ proves nothing about a file that was never written through this tool:
   in a diff — and bounds the result. `Note` takes a different path, and it is
   the weaker one: it is printed with `%q`, which escapes the same runes but
   bounds nothing, and the `MaxNoteLen` check sits in the *write* path
-  (`lease.go:589`), so it holds only for a lease this tool wrote. A note in a
+  (`lease.go:615`), so it holds only for a lease this tool wrote. A note in a
   file written any other way is read back at whatever length it has and printed
-  in full: bounded only by `MaxLeaseFile` (64 KiB, `lease.go:803`), which is the
-  bound on the whole file and sixteen times the 4 KiB `MaxNoteLen` promises
+  in full: bounded only by `MaxLeaseFile` (64 KiB, read side `lease.go:829`),
+  which is the bound on the whole file and sixteen times the 4 KiB
+  `MaxNoteLen` promises
   — the same gap this section's own heading warns about, still open,
   tracked with the display-bounds follow-up rather than claimed as fixed here.
 
