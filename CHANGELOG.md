@@ -166,7 +166,8 @@
   1.27.4 to 1.27.5, agentscope to v0.27.0, gitsafe to v0.92.0, `x/mod` to
   v0.44.0 and `x/sys` to v0.51.0; in `.github/workflows/ci.yml`, three lines, all
   of them `go-fleettools/fleettools` — covblocks v0.157.0 to v0.226.0 and
-  vulngate v0.156.0 to v0.226.0 in both of the jobs that install it. The Go
+  vulngate v0.156.0 to v0.226.0 in both of the steps that install it — both of
+  them in the `test` job, which is the only job that installs either tool. The Go
   directive has no second place to match: the workflow reads
   `go-version-file: go.mod`, so `go.mod` is the only pin there is. No code
   change.
@@ -284,10 +285,14 @@
 - Not closed by this: a bare name whose owner is unknown to the store still
   stands as its own resource, because a name without a slash is a legitimate
   worktree topic here and nothing in it says who the owner is. That half
-  landed separately in #57, released in **v0.15.1** — two releases after this
-  one, so a reader of this entry alone does not have that half; #23 was closed
-  on 2026-11-29, two days after this tag, and by that commit, not by this
-  release.
+  landed separately in #57, released in **v0.15.1** — the third release after
+  this one (v0.14.1, v0.15.0, v0.15.1), so a reader of this entry alone does not
+  have that half. #23 was closed on 2026-11-29, two days after this tag and
+  almost seventeen hours after #57 merged, by hand rather than by a commit: the
+  close event carries no commit, and 392a143 appears on the issue only as a
+  reference. So the work is #57's, not this release's — but nothing automatic
+  recorded that, which is why the dates and the issue state disagree about who
+  finished it.
 
 ## v0.13.1 - 2026-11-23
 
@@ -492,12 +497,16 @@ where it is: a tag is never moved or reused.
 ## v0.9.0 - 2026-11-14
 
 - `mem-add` refuses (exit 2) an index line that does not link `<memory-name>.md`,
-  before writing anything. `<memory-name>` may carry `.md`. (#27)
+  before writing anything. `<memory-name>` may carry `.md`. (#27, #31)
 - `mem-add <memory-name>` alone builds the line from the memory's frontmatter
   (`name`, `description`); a missing file or description is refused (exit 2).
 - `mem-verify` no longer answers `ok` for text that names a memory without
   linking it: reachability is the `orphans` walk. A legacy record whose line has
-  no link is reported `MISSING` and not re-inserted. (#27)
+  no link is reported `MISSING` and not re-inserted. (#27, #31)
+- All three bullets above are one change: `v0.8.0..v0.9.0` holds a single commit,
+  `d048e86` (#31), which closed issue #27. The entry cited only the issue, which
+  is the number the rest of this file does not use — elsewhere a parenthesis is
+  the pull request.
 
 ## v0.8.0 - 2026-11-12
 
