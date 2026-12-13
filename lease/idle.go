@@ -1,11 +1,13 @@
 package lease
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -101,7 +103,7 @@ func (s Store) lock(p string) (unlock func(), err error) {
 	// Name the holder, so a person can act: a holder that is stopped but alive
 	// (SIGSTOP, a debugger, a hung disk) keeps its lock until it dies, by design.
 	who := ""
-	b, _ := os.ReadFile(lp)
+	b := readSmall(lp)
 	if pid, h, ok := parseToken(string(b)); ok {
 		who = fmt.Sprintf(" by pid=%d host=%s", pid, h)
 	}
@@ -169,7 +171,7 @@ func tryHold(f *os.File, fp, lp, tok string) error {
 	// older than lockAbandon. A young one with a live pid stays: the flock alone
 	// cannot say the holder is dead, because a sidecar that was unlinked and
 	// recreated lets us take it while the holder lives.
-	b, _ := os.ReadFile(lp)
+	b := readSmall(lp)
 	//
 	// A `noflock:` lock file (its holder fell back, so it holds no OS lock) is
 	// judged as the fallback judges any O_EXCL lock: its pid dead on this host, or
@@ -263,7 +265,7 @@ func newToken() string {
 
 // unlockIfMine removes the lock file only while it still holds tok.
 func unlockIfMine(lp, tok string) {
-	if got, err := os.ReadFile(lp); err == nil && (string(got) == tok || string(got) == noflockOf(tok)) {
+	if got := readSmall(lp); string(got) == tok || string(got) == noflockOf(tok) {
 		os.Remove(lp)
 	}
 }
@@ -360,8 +362,14 @@ func (s Store) recordTake(prev Lease, to string, now time.Time) {
 	idle := now.Sub(prev.LastActive()).Round(time.Second)
 	t := Take{Resource: prev.Resource, From: prev.Owner, To: to, At: now, IdleFor: idle.String()}
 	body, _ := json.Marshal(t) // a struct of strings and a time cannot fail to marshal
-	if f, err := os.OpenFile(s.takesPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-		f.Write(append(body, '\n'))
+	// O_NONBLOCK: a FIFO at takes.log must not stop the take-over that is
+	// recording itself. And the log has a ceiling: Takes reads only a tail, so
+	// the older lines are already unread, and growing past maxTakesFile would be
+	// disk spent on nobody.
+	if f, err := os.OpenFile(s.takesPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock, 0o644); err == nil {
+		if info, serr := f.Stat(); serr == nil && info.Mode().IsRegular() && info.Size() < maxTakesFile {
+			f.Write(append(body, '\n'))
+		}
 		f.Close()
 	}
 	_, _ = s.Tell(prev.Resource, "agentsync", fmt.Sprintf(
@@ -371,8 +379,14 @@ func (s Store) recordTake(prev Lease, to string, now time.Time) {
 }
 
 // Takes reads the take-over log, oldest first. A missing log is no takes.
+//
+// ⛔ ONLY THE LAST maxTakesRead BYTES ARE READ. The log is appended to by every
+// take-over and never truncated, in a directory every session writes, so
+// os.ReadFile read whatever size it had grown to -- or whatever anybody had made
+// it. The newest takes are the ones a reader wants, so the bound is on the tail:
+// a log longer than that costs its oldest lines, not the whole answer.
 func (s Store) Takes() ([]Take, error) {
-	b, err := os.ReadFile(s.takesPath())
+	b, err := readTail(s.takesPath(), maxTakesRead)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -387,6 +401,59 @@ func (s Store) Takes() ([]Take, error) {
 		}
 	}
 	return out, nil
+}
+
+// maxTakesRead bounds what Takes reads from takes.log.
+const maxTakesRead = 1 << 20
+
+// maxTakesFile is the size past which recordTake stops appending.
+const maxTakesFile = 16 << 20
+
+// readTail reads the last limit bytes of the regular file at p, without ever
+// blocking on it. When it had to cut, the first line is dropped: it begins
+// part way through a record and would parse as nothing (or as the wrong thing).
+func readTail(p string, limit int64) ([]byte, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|openNonBlock, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("lease: %s is %s, not a regular file", named(p), info.Mode().Type())
+	}
+	cut := info.Size() > limit
+	if cut {
+		if _, err := f.Seek(info.Size()-limit, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return nil, err
+	}
+	if cut {
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			b = b[i+1:]
+		} else {
+			b = nil
+		}
+	}
+	return b, nil
+}
+
+// readSmall is a lock file's content, or "" for anything this tool did not
+// write: a lock token is a few dozen bytes, so a file past 512 is not one, and
+// a FIFO or a directory is not read at all.
+func readSmall(p string) []byte {
+	b, err := readAtMost(p, 512)
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 func splitLines(b []byte) [][]byte {

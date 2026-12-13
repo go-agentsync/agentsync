@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -393,9 +394,20 @@ func dashedBare(dashed, bare string) bool {
 // four bytes, so 200 runes of any name a person would write always fit inside
 // 800 and only an escaped rune, which costs six, is ever cut by the byte rule.
 // The ceiling on the whole result is maxBytes plus the three bytes of "…".
-func Display(s string) string {
-	const maxRunes = 200
-	const maxBytes = 4 * maxRunes
+func Display(s string) string { return display(s, 200) }
+
+// MaxMessageText bounds the text of one message, in bytes, at the WRITER:
+// Tell refuses more. It is also what DisplayText prints at most, so the reader
+// and the writer cannot disagree about how long a message is.
+const MaxMessageText = 8 << 10
+
+// DisplayText is Display for free text a person wrote on purpose -- a message --
+// where 200 runes would cut a handover in half. The escaping is the same, and so
+// is the guarantee that the result is bounded; only the length differs.
+func DisplayText(s string) string { return display(s, MaxMessageText) }
+
+func display(s string, maxRunes int) string {
+	maxBytes := 4 * maxRunes
 	var b strings.Builder
 	n := 0
 	for _, r := range s {
@@ -450,6 +462,18 @@ func reason(err error) error {
 // It exists so that Display can MEASURE what a rune costs before committing to
 // it: the length of the escape is the cost, and no table has to agree with the
 // writing code about what that length is.
+//
+// ⛔ THE PREDICATE IS strconv.IsPrint, NOT unicode.IsControl, and it is the
+// only place in this module that decides. strconv.Quote -- what `%q` prints --
+// escapes everything IsPrint refuses; unicode.IsControl is category Cc alone,
+// so it passed U+200B and U+2060 (invisible), U+FEFF, the whole tag block
+// U+E0000.. (invisible text a model reads and a person cannot), the private
+// use area, unassigned code points, and spaces such as U+00A0 and U+3000 that
+// make two different names look like one. The earlier list of bidi and line
+// separator runes was an attempt to patch that weaker predicate one rune at a
+// time; TestEscapeOfRefusesWhatQuoteRefuses sweeps every code point instead.
+// A rune above U+FFFF is spelled \UXXXXXXXX, as strconv does, so the escape is
+// not read as a four-digit one followed by a digit.
 func escapeOf(r rune) string {
 	switch {
 	case r == '\t':
@@ -458,33 +482,13 @@ func escapeOf(r rune) string {
 		return `\n`
 	case r == '\r':
 		return `\r`
-	case unicode.IsControl(r), isBidiOverride(r), isLineSeparator(r), r == unicode.ReplacementChar:
+	case !strconv.IsPrint(r), r == unicode.ReplacementChar:
+		if r > 0xffff {
+			return fmt.Sprintf(`\U%08x`, r)
+		}
 		return fmt.Sprintf(`\u%04x`, r)
 	}
 	return ""
-}
-
-// isLineSeparator reports the two runes that END A LINE without being control
-// characters to unicode.IsControl: they are category Zl and Zp, so every test
-// written against IsControl passes them straight through.
-//
-// ⛔ They forge a row of a listing exactly as "\n" does, and that is the whole
-// reason Display escapes "\n". The text Display produces is also read by
-// another session's MODEL, and a line break is where an injected instruction
-// starts looking like a line of its own.
-func isLineSeparator(r rune) bool {
-	return r == 0x2028 || r == 0x2029
-}
-
-// isBidiOverride reports the runes that reorder the text around them. They are
-// not control characters to unicode.IsControl, and they are how a name is made
-// to read as something else entirely.
-// U+061C (ARABIC LETTER MARK) is one of them and was missing: it is a bidi
-// control of the same family as U+200E and U+200F, it is invisible, and no test
-// written against unicode.IsControl sees it either.
-func isBidiOverride(r rune) bool {
-	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) ||
-		r == 0x200f || r == 0x200e || r == 0x061c
 }
 
 // SameRepository reports whether two NORMALISED keys name one repository under
@@ -525,8 +529,20 @@ func SameRepository(a, b string) bool {
 // new one meet.
 func (s Store) overlapping(target, key, owner string, now time.Time) (*Lease, error) {
 	entries, err := os.ReadDir(s.Dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil // never created: nobody has claimed anything
+	}
 	if err != nil {
-		return nil, nil // a directory that cannot be listed is not a conflict
+		// A path that is not a directory at all holds no lease, and every write
+		// into it fails on its own (see TestADirectoryThatCannotBeListed...).
+		if fi, serr := os.Stat(s.Dir); serr == nil && !fi.IsDir() {
+			return nil, nil
+		}
+		// ⛔ A DIRECTORY THAT EXISTS AND CANNOT BE LISTED IS NOT A DIRECTORY WITH
+		// NOTHING IN IT. This used to answer "no conflict", so a claim on `o/r`
+		// went through against a live lease on `o` that nobody could see -- the
+		// same unread-as-negative answer every other reader here refuses.
+		return nil, fmt.Errorf("%w: the claims directory cannot be listed, so a lease that encloses %s cannot be ruled out: %w", ErrUnread, key, reason(err))
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".lease") {
@@ -884,6 +900,18 @@ func readAtMost(p string, limit int64) ([]byte, error) {
 		// sentinel is added to every OTHER reason an open fails -- a permission
 		// bit, a vanished mount -- which leave a lease sitting there unread.
 		if errors.Is(err, os.ErrNotExist) {
+			// ⛔ "NOT THERE" IS ABOUT THE NAME, and a dangling symlink has one:
+			// Open follows it to nothing and says ErrNotExist, so the claim path
+			// read "gone since the create failed", tried the create again, hit the
+			// same name, and answered "lost the race twice" for ever -- a resource
+			// wedged by one `ln -s nowhere o-r.lease`, with a message blaming a
+			// race that never happened. The name is occupied by something this
+			// tool never wrote (it links regular files), which is the torn-file
+			// answer: the claim path replaces it, removing the link and not its
+			// target.
+			if li, lerr := os.Lstat(p); lerr == nil && li.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("lease: %s is a symbolic link to nothing, so this tool never wrote it", named(p))
+			}
 			return nil, err
 		}
 		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, named(p), reason(err))
@@ -998,24 +1026,45 @@ func (s Store) Covering(resource string) ([]Lease, error) {
 
 // List returns every lease, expired ones included, so a caller can show what is
 // stale rather than hide it.
+//
+// List is the LENIENT listing: a lease it could not read is left out without a
+// word, which is right for a caller that only needs the holders it can see and
+// wrong for any caller that prints "nobody holds it". Those use Inventory.
 func (s Store) List() ([]Lease, error) {
+	out, _, err := s.Inventory()
+	return out, err
+}
+
+// Inventory is List that says what it could not read. unread holds one error
+// per lease file that EXISTS and whose contents this package never saw (too
+// large, not openable, a disk that failed part way); each wraps ErrUnread and
+// names the file, already escaped. A torn file -- read, and not a lease -- is
+// not in it: nothing holds anything behind it, as Covering also rules.
+//
+// ⛔ A CALLER THAT SAYS "NOBODY HOLDS IT" MUST ASK THIS, NOT List. The
+// unreadable file may be exactly that resource's lease; the answer to "who
+// holds it" is then "unknown", and the listing has to carry the difference.
+func (s Store) Inventory() (leases []Lease, unread []error, err error) {
 	entries, err := os.ReadDir(s.Dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []Lease
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".lease") {
 			continue
 		}
-		l, err := s.read(filepath.Join(s.Dir, e.Name()))
-		if err != nil {
+		l, rerr := s.read(filepath.Join(s.Dir, e.Name()))
+		if errors.Is(rerr, ErrUnread) {
+			unread = append(unread, rerr)
+			continue
+		}
+		if rerr != nil {
 			continue // a torn file is not worth failing the whole listing
 		}
-		out = append(out, l)
+		leases = append(leases, l)
 	}
-	return out, nil
+	return leases, unread, nil
 }

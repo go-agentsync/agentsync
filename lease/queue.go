@@ -81,15 +81,30 @@ const maxQueueFile = 64 << 10
 // readQueueStrict is readQueue without the leniency: a corrupt file is an
 // error, so a caller that REPORTS can tell it from an empty queue.
 func (s Store) readQueueStrict(qp string, limit int64) ([]Waiter, error) {
-	b, err := os.ReadFile(qp)
+	// ⛔ BOUNDED AND OPENED NON-BLOCKING, whatever the caller's limit. os.ReadFile
+	// reads a whole file of any size into memory and blocks on a FIFO, and the
+	// claim path (limit 0) read EVERY queue file in a directory every session
+	// writes: one big file, or one `mkfifo x.queue`, froze or exhausted each
+	// claim on the machine. maxQueueFile is also what writeQueue refuses to
+	// exceed, so the reader's bound is the writer's.
+	if limit <= 0 || limit > maxQueueFile {
+		limit = maxQueueFile
+	}
+	b, err := readAtMost(qp, limit)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if limit > 0 && int64(len(b)) > limit {
+	if errors.Is(err, ErrOversize) {
 		return nil, fmt.Errorf("%w: over %d bytes", errCorruptQueue, limit)
+	}
+	if err != nil {
+		if !errors.Is(err, ErrUnread) {
+			// Not a regular file (a directory, a FIFO): refused, never waited on,
+			// and an ERROR, not an empty line -- a line that cannot be read must
+			// not hand the lease to whoever asks first.
+			return nil, fmt.Errorf("%w: %v", ErrUnread, err)
+		}
+		return nil, err
 	}
 	var ws []Waiter
 	if err := json.Unmarshal(b, &ws); err != nil {
@@ -107,6 +122,12 @@ func (s Store) writeQueue(qp string, ws []Waiter) error {
 		return nil
 	}
 	body, _ := json.MarshalIndent(ws, "", "  ") // strings and times cannot fail to marshal
+	// The reader's bound is the writer's: a queue this tool could not read back
+	// is one every claim then counts as empty (readQueue), so the line it was
+	// holding would silently vanish.
+	if int64(len(body)) > maxQueueFile {
+		return fmt.Errorf("the line for %s would be %d bytes, past the %d every reader accepts", Display(filepath.Base(qp)), len(body), maxQueueFile)
+	}
 	// ⛔ A PRIVATE temporary name. A fixed one is shared by any two writers the
 	// lock fails to separate (a lock taken as stale from a stalled holder), and
 	// the second rename then finds nothing: review of #53 lost 24 of 24
@@ -378,7 +399,14 @@ func (s Store) merged(resource string) ([]Waiter, error) {
 // lease of another session holds it, under its name or an overlapping one.
 func (s Store) grantable(w Waiter, now time.Time) bool {
 	p := s.path(w.Resource)
-	if cur, err := s.read(p); err == nil && cur.Owner != w.Owner && !cur.Takeable(now, s.Idle) {
+	cur, rerr := s.read(p)
+	if rerr == nil && cur.Owner != w.Owner && !cur.Takeable(now, s.Idle) {
+		return false
+	}
+	// ⛔ overlapping skips the file at p itself, so it cannot be the one to say
+	// that file is unread: without this line a waiter's own lease file that
+	// nobody could read counted as free, and the waiter was granted over it.
+	if errors.Is(rerr, ErrUnread) {
 		return false
 	}
 	// A file this tool declined to read is NOT a resource nobody holds, so it is

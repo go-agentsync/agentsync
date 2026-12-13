@@ -1002,7 +1002,7 @@ func showMessages(s lease.Store, resource string) {
 // oneLine keeps a multi-line message from breaking the column this prints in,
 // without throwing any of it away.
 func oneLine(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	return lease.DisplayText(strings.Join(strings.Fields(s), " "))
 }
 
 var errUnavailable = errors.New("at least one resource is held by another session")
@@ -1112,12 +1112,22 @@ func claims(args []string) error {
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	ls, err := store().List()
+	ls, unread, err := store().Inventory()
 	if err != nil {
 		return err
 	}
+	// ⛔ A lease file that could not be read is NOT a free resource: List skips it,
+	// so without this the listing below would say "nobody holds it" about a
+	// resource somebody may hold. Each one is named, escaped.
+	for _, u := range unread {
+		fmt.Printf("UNREAD   %s\n", lease.Display(u.Error()))
+	}
 	lines := store().Lines()
 	if len(ls) == 0 && len(lines) == 0 {
+		if len(unread) > 0 {
+			fmt.Printf("no readable lease; %d lease file(s) could not be read, so nothing can be said to be free\n", len(unread))
+			return nil
+		}
 		fmt.Println("no resource is claimed")
 		return nil
 	}
@@ -1166,12 +1176,16 @@ func claims(args []string) error {
 	}
 	sort.Strings(free)
 	for _, r := range free {
-		fmt.Printf("%-8s %-42s nobody holds it\n         in line: %s\n", "free", r, lineText(lines[r]))
+		holds := "nobody holds it"
+		if len(unread) > 0 {
+			holds = fmt.Sprintf("no readable lease holds it (%d unread)", len(unread))
+		}
+		fmt.Printf("%-8s %-42s %s\n         in line: %s\n", "free", lease.Display(r), holds, lineText(lines[r]))
 	}
 	if hidden > 0 {
 		fmt.Printf("\n%d expired lease(s) not shown; --all to see them.\n", hidden)
 	}
-	if len(shown) == 0 && len(free) == 0 {
+	if len(shown) == 0 && len(free) == 0 && len(unread) == 0 {
 		fmt.Println("nothing is held right now.")
 	}
 	return nil

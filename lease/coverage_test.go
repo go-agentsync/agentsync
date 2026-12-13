@@ -75,16 +75,26 @@ func TestADirectoryOneCannotCreateInIsReportedNotReadAsHeld(t *testing.T) {
 }
 
 // A dangling link is a name that exists (the link refuses it) and a file that
-// does not (the read finds nothing): the one state in which the create and the
-// take-over each conclude "try again", twice.
-func TestAClaimThatLosesTheRaceTwiceSaysSo(t *testing.T) {
+// does not (the read finds nothing). It used to wedge the resource for ever
+// behind "lost the race twice", a race that never happened; it is now what it
+// is, a name this tool never wrote, and the claim replaces it. The EFFECT is
+// asserted: the name is a regular file afterwards, and the link's target was
+// not created through it.
+func TestADanglingLinkAtALeaseNameIsReplacedNotWedged(t *testing.T) {
 	s := store(t, time.Unix(1000, 0))
-	if err := os.Symlink(filepath.Join(s.Dir, "nowhere"), s.path("o/r")); err != nil {
+	target := filepath.Join(s.Dir, "nowhere")
+	if err := os.Symlink(target, s.path("o/r")); err != nil {
 		t.Skip("no symlinks here")
 	}
-	_, err := s.Acquire("o/r", "alice", "", time.Hour)
-	if err == nil || !strings.Contains(err.Error(), "lost the race twice") {
-		t.Fatalf("got %v, want the lost-race error", err)
+	if _, err := s.Acquire("o/r", "alice", "", time.Hour); err != nil {
+		t.Fatalf("a dangling link wedged the claim: %v", err)
+	}
+	fi, err := os.Lstat(s.path("o/r"))
+	if err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("the lease name is %v, %v; want a regular file", fi, err)
+	}
+	if _, err := os.Lstat(target); err == nil {
+		t.Error("the link's target was created: the write went through the link")
 	}
 }
 

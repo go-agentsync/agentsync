@@ -1,9 +1,9 @@
 package lease
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -60,6 +60,17 @@ func (s Store) Tell(resource, from, text string) (Message, error) {
 	if strings.TrimSpace(resource) == "" {
 		return Message{}, errors.New("a message needs a resource to be about")
 	}
+	// ⛔ A BOUND ON THE READER IS A BOUND ON ITS WRITER. Messages reads at most
+	// maxMessagesFile of a resource's inbox, and Tell used to append without
+	// looking: a text of any length, to a file of any size, so one session could
+	// make an inbox every other session's reader refuses -- and the messages
+	// already in it with it. Refused here, before a byte reaches the disk.
+	if len(text) > MaxMessageText {
+		return Message{}, fmt.Errorf("a message of %d bytes (limit %d): every holder reads it on every claim -- put the detail in a file and say where it is", len(text), MaxMessageText)
+	}
+	if len(resource) > MaxResourceLen || len(from) > MaxResourceLen {
+		return Message{}, fmt.Errorf("a resource or sender of more than %d bytes names nobody", MaxResourceLen)
+	}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return Message{}, err
 	}
@@ -72,11 +83,24 @@ func (s Store) Tell(resource, from, text string) (Message, error) {
 	if err != nil {
 		return Message{}, err
 	}
-	f, err := os.OpenFile(s.messagesPath(resource), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	// O_NONBLOCK for the same reason readAtMost has it: a FIFO at this name makes
+	// a plain open for writing wait for a reader that never comes, inside every
+	// session's `tell` and every gate's recordTake.
+	f, err := os.OpenFile(s.messagesPath(resource), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock, 0o600)
 	if err != nil {
 		return Message{}, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return Message{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return Message{}, fmt.Errorf("lease: the inbox for %s is %s, not a regular file", Display(resource), info.Mode().Type())
+	}
+	if info.Size()+int64(len(body))+1 > maxMessagesFile {
+		return Message{}, fmt.Errorf("the inbox for %s holds %d bytes of the %d every reader accepts: the holder has not cleared it (agentsync forget %s)", Display(resource), info.Size(), maxMessagesFile, Display(resource))
+	}
 	if err := appendLine(f, append(body, '\n')); err != nil {
 		return Message{}, err
 	}
@@ -85,6 +109,10 @@ func (s Store) Tell(resource, from, text string) (Message, error) {
 	// moment anybody could notice.
 	return m, f.Sync()
 }
+
+// maxMessagesFile bounds one resource's inbox, for the reader and -- through
+// Tell -- for every writer.
+const maxMessagesFile = 1 << 20
 
 // appendLine is the one Write of a message; a variable so a test can make it
 // fail, which a real file cannot be made to do portably.
@@ -103,22 +131,22 @@ var appendLine = func(f *os.File, b []byte) error { _, err := f.Write(b); return
 //
 // A maxAge of zero means keep everything.
 func (s Store) Messages(resource string, maxAge time.Duration) (live []Message, dropped int, err error) {
-	f, err := os.Open(s.messagesPath(resource))
+	// Bounded as a whole and opened non-blocking (readAtMost): the inbox is a
+	// file every session may append to, and a FIFO or a very large one must be a
+	// named refusal, not a hang or an allocation. A file too large is an ERROR,
+	// not a prefix -- a truncated read would hand back older messages and hide
+	// the newest, which is the reverse of what a holder needs.
+	b, err := readAtMost(s.messagesPath(resource), maxMessagesFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, 0, nil // nothing was ever said, which is not a failure
 	}
 	if err != nil {
 		return nil, 0, err
 	}
-	defer f.Close()
 
 	now := s.now()
-	sc := bufio.NewScanner(f)
-	// A long message must not truncate into a different message: the default
-	// 64KiB token limit would cut one and hand back a prefix that still parses.
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	for _, raw := range splitLines(b) {
+		line := strings.TrimSpace(string(raw))
 		if line == "" {
 			continue
 		}
@@ -134,9 +162,6 @@ func (s Store) Messages(resource string, maxAge time.Duration) (live []Message, 
 			continue
 		}
 		live = append(live, m)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, dropped, err
 	}
 	sort.Slice(live, func(i, j int) bool { return live[i].At.Before(live[j].At) })
 	return live, dropped, nil
