@@ -503,13 +503,18 @@ proves nothing about a file that was never written through this tool:
     the take is still recorded, and its `takes.log` line carries an
     `unnotified` field saying why the holder was not told.
   - **`takes.log`.** At most 1 MiB, equal to what `takes` reads. A record that
-    would pass it moves the full log to `takes.log.1` (replacing the previous
-    one) and starts a new log: nothing is dropped, and `takes` shows only the
-    current log.
+    would pass it moves the full log to `takes.log.1` and starts a new log.
+    **Only the last two logs are kept**: the next rotation replaces
+    `takes.log.1`, and the records in it are then gone (a test holds this at the
+    second rotation). `takes` reads both files. A take-over whose record cannot
+    be written (the log's lock cannot be taken, or `takes.log` or `takes.log.1`
+    is not a regular file) is refused, naming the file, before the lease moves.
   - **Queue.** At most 64 KiB. A queue file past that (an older version wrote
-    it without a bound) is refused by name, by `wait` and `leave` alike, and
-    left as it is: inspect it and remove it by hand. A torn queue is still read
-    as empty.
+    it without a bound), or one that is not a regular file, is refused by name
+    by `wait`, `leave`, `claim` and `claims` alike -- also when it is the line of
+    ANOTHER spelling, since its resource cannot be read and cannot be ruled out
+    as the one asked for -- and left as it is: inspect it and remove it by hand.
+    A torn queue is still read as empty.
   - **Session record file** (`sessions/<owner>.json`, used by `mem-add` and
     `mem-verify`). At most 1 MiB for both reader and writer, read without
     blocking, and replaced atomically through a temporary of an unpredictable
@@ -518,9 +523,12 @@ proves nothing about a file that was never written through this tool:
   - **Lock files.** `<name>.lock` and `<name>.lock.flock` must be regular files
     this tool made. A directory or a link at either name is a named error
     ("remove it by hand"), not a wait; the sidecar is opened with `O_NOFOLLOW`
-    where the platform has it (darwin, linux and the BSDs), so a dangling link
-    cannot make the tool create its target outside the store. The inbox and
-    `takes.log` are opened the same way.
+    where the platform has it (darwin, linux, the BSDs, solaris, illumos and
+    aix), so a dangling link cannot make the tool create its target outside the
+    store. The inbox and `takes.log` are opened the same way. **On Windows,
+    js/wasm and wasip1 that flag does not exist and Windows follows a link at
+    the final name: there the protection is only the regular-file check made
+    before the write and the permissions of the store's directory.**
   - **`tell -f <file>`** opens without blocking, refuses anything that is not a
     regular file by name (a FIFO no longer hangs the command), and reads at
     most 16 KiB plus one byte of any file, refusing it when there was more.

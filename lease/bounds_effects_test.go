@@ -242,7 +242,10 @@ func TestNothingIsAppendedWhenTheLockCannotBeTaken(t *testing.T) {
 	if err := os.Mkdir(s2.takesPath()+".lock.flock", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	s2.recordTake(Lease{Resource: "o/r", Owner: "a"}, "b", at)
+	if end, err := s2.beginTake(); err == nil {
+		end()
+		t.Error("beginTake went ahead without the log's lock")
+	}
 	if n := fileSize(t, s2.takesPath()); n != -1 {
 		t.Errorf("an unlocked recordTake left %d bytes in takes.log", n)
 	}

@@ -18,19 +18,20 @@
   - `tell -f <FIFO>` hung inside the command, and `-f <huge file>` was read into
     memory before being refused. It opens without blocking, refuses non-regular
     files by name, and reads at most 16 KiB plus one byte.
-  - **Inbox.** The room check ran outside any lock: 16 concurrent `tell`s
-    brought an inbox to 1,055,740 bytes against a bound of 1,048,576, past
-    which `messages` refused the whole file. The check and the append are now
-    one step under the inbox's lock. An ordinary `tell` stops 16 KiB short of
-    the bound so the take-over notice, which used to be silenced by a full inbox
-    (`_, _ =`), can still land; when even that is full, the take record carries
-    an `unnotified` field with the reason. The inbox is opened with `O_NOFOLLOW`
-    (it was appended through a symlink), and `messages` no longer parses a line
-    with no `"text"` key (1 MiB of `{}` lines cost 201,240,800 bytes and
-    699,192 allocations on every claim).
-  - **`takes.log`** at its ceiling is moved to `takes.log.1` and a new one is
-    started; the record used to be dropped without a word. It is opened with
-    `O_NOFOLLOW` and `O_NONBLOCK` and written under its own lock.
+  - **Inbox (a bound ADDED; v0.21.0 had none).** v0.21.0 read the inbox with
+    a line scanner and had no ceiling on its size. It now has one, 1 MiB, held
+    under the inbox's own lock so the room check and the append are one step.
+    An ordinary `tell` stops 16 KiB short of it, so the take-over notice can
+    still land; when even that is full, the take record carries an `unnotified`
+    field with the reason. The inbox is opened with `O_NOFOLLOW` and
+    `O_NONBLOCK`, and `messages` counts a line whose `"text"` member is not a
+    string as dropped without parsing it.
+  - **`takes.log` (a bound ADDED; v0.21.0 had none).** The log has a 1 MiB
+    ceiling, equal to what `takes` reads, written under its own lock and opened
+    with `O_NOFOLLOW` and `O_NONBLOCK`. At the ceiling it is moved to
+    `takes.log.1`; only the last two logs are kept, and `takes` reads both. A
+    take-over whose record cannot be written (the log's lock, a directory at
+    `takes.log` or `takes.log.1`) is refused before the lease moves.
   - **Queue.** A queue file past 64 KiB that still parsed (an older version
     wrote it unbounded) was read as empty by `wait`, which then replaced it with
     one waiter. It is now refused by name, and left untouched.

@@ -47,7 +47,7 @@ var (
 	currentUser = user.Current
 	getwd       = os.Getwd
 	underTest   = testing.Testing
-	readIndex   = os.ReadFile
+	readIndex   = lease.ReadIndexFile
 )
 
 func home() string {
@@ -353,7 +353,7 @@ func (u usageError) Unwrap() error { return u.error }
 // lineFromFrontmatter builds "- [title](name.md): description" from the
 // memory's own frontmatter, and refuses naming what is missing.
 func lineFromFrontmatter(path, name string) (string, error) {
-	b, err := os.ReadFile(path)
+	b, err := lease.ReadIndexFile(path)
 	if err != nil {
 		return "", usageError{fmt.Errorf("cannot build an index line: %s.md is not readable (%v); give the line as a second argument", name, err)}
 	}
@@ -413,14 +413,21 @@ func memAdd(args []string) error {
 		return usageError{fmt.Errorf("the index line must link the memory as [title](%s.md); %q does not (nothing would point at the file)", name, line)}
 	}
 
-	err := withIndexLease(func() error {
+	// Read the session's records BEFORE the index is touched: an unreadable
+	// record used to be found after the index line was written, leaving a
+	// partial write behind a failure.
+	rs, err := loadRecords()
+	if err != nil {
+		return err
+	}
+	err = withIndexLease(func() error {
 		b, err := readIndex(*idx)
 		if err != nil {
 			return err
 		}
 		out, changed := insert(string(b), line, *section)
 		if changed {
-			if err := os.WriteFile(*idx, []byte(out), 0o644); err != nil {
+			if err := lease.WriteIndexFile(*idx, []byte(out)); err != nil {
 				return err
 			}
 		}
@@ -440,10 +447,6 @@ func memAdd(args []string) error {
 		return err
 	}
 
-	rs, err := loadRecords()
-	if err != nil {
-		return err
-	}
 	for _, r := range rs {
 		if r.Name == name {
 			return nil
@@ -453,7 +456,7 @@ func memAdd(args []string) error {
 	// there rather than at the bottom of the file.
 	sec := *section
 	if sec == "" {
-		if b, err := os.ReadFile(*idx); err == nil {
+		if b, err := readIndex(*idx); err == nil {
 			sec = enclosingSection(string(b), line)
 		}
 	}
@@ -554,7 +557,7 @@ func memVerify(args []string) error {
 	missing, changed, gone, hubbed := 0, 0, 0, 0
 	goneAt := map[int]bool{}
 	for i, r := range rs {
-		b, err := os.ReadFile(r.Index)
+		b, err := lease.ReadIndexFile(r.Index)
 		if err != nil {
 			return err
 		}
@@ -589,7 +592,7 @@ func memVerify(args []string) error {
 					if !cut {
 						return nil
 					}
-					return os.WriteFile(r.Index, []byte(out), 0o644)
+					return lease.WriteIndexFile(r.Index, []byte(out))
 				}); err != nil {
 					return err
 				}
@@ -660,7 +663,7 @@ func memVerify(args []string) error {
 				return err
 			}
 			out, _ := insert(string(b), r.Line, r.Section)
-			return os.WriteFile(r.Index, []byte(out), 0o644)
+			return lease.WriteIndexFile(r.Index, []byte(out))
 		}); err != nil {
 			return err
 		}

@@ -157,6 +157,27 @@ var appendLine = func(f *os.File, b []byte) error { _, err := f.Write(b); return
 // json.Marshal always emits).
 var textKey = []byte(`"text"`)
 
+// hasTextString reports whether line spells the "text" member with a STRING
+// value: the key, optional blanks, a colon, optional blanks, an opening quote.
+// The key alone is not enough -- `{"text":1}` has it, is no message, and cost
+// 44,195,336 bytes and 476,722 allocations to parse by the megabyte -- so the
+// filter is on the member's type. It allocates nothing.
+func hasTextString(line []byte) bool {
+	for rest := line; ; {
+		i := bytes.Index(rest, textKey)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(textKey):]
+		// `"text":"` with blanks allowed around the colon; a one-byte-per-step
+		// scan, so nothing is allocated.
+		v := bytes.TrimLeft(rest, " \t")
+		if bytes.HasPrefix(v, []byte(":")) && bytes.HasPrefix(bytes.TrimLeft(v[1:], " \t"), []byte(`"`)) {
+			return true
+		}
+	}
+}
+
 // Messages reads what has been left about a resource, dropping anything older
 // than maxAge and SAYING HOW MANY it dropped.
 //
@@ -193,7 +214,7 @@ func (s Store) Messages(resource string, maxAge time.Duration) (live []Message, 
 		// and is counted dropped WITHOUT being parsed: parsing allocates about 400
 		// bytes a line, so 1 MiB of `{}` lines cost 201,240,800 bytes and 699,192
 		// allocations on every claim by every session.
-		if !bytes.Contains(line, textKey) {
+		if !hasTextString(line) {
 			dropped++
 			continue
 		}

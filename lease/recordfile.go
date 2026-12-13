@@ -15,7 +15,14 @@ const MaxRecordFile = 1 << 20
 // when it is not a regular file, and refused past MaxRecordFile -- never
 // os.ReadFile, which waits on a FIFO for ever and holds a file of any size in
 // memory. Reading at most MaxRecordFile+1 bytes is what bounds the cost.
+//
+// A symbolic link is refused too: it names a file this tool did not write, and
+// following one returned 33 bytes from outside the store. A path that is not
+// there stays os.ErrNotExist, which callers treat as "no record yet".
 func ReadRecordFile(p string) ([]byte, error) {
+	if err := refuseNotRegular(p); err != nil {
+		return nil, err
+	}
 	return readAtMost(p, MaxRecordFile)
 }
 

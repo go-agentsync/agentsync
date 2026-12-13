@@ -324,17 +324,34 @@ func (s Store) takeOver(p string, body []byte, l Lease, owner string, now time.T
 	if !cur.Takeable(now, s.Idle) {
 		return Lease{}, false, &Held{By: cur}
 	}
+	// Taken while its deadline had NOT passed: only its inactivity justified it,
+	// so say so -- to the holder, who finds out on its next agentsync call instead
+	// of at a refused push, and in a log anyone can read.
+	//
+	// ⛔ A TAKE-OVER THAT CANNOT BE RECORDED IS REFUSED, BEFORE THE LEASE MOVES. The
+	// record used to be best effort with no error to return, so a directory at
+	// takes.log.lock.flock, a directory at takes.log.1 or a lock held by someone
+	// else made the take-over succeed and leave no trace anywhere: the holder was
+	// never told and nobody could read that it happened. The log's lock is taken
+	// and its two files checked here, under the lease's lock, and held until the
+	// record is written.
+	var endLog func()
+	if !cur.Expired(now) {
+		if endLog, err = s.beginTake(); err != nil {
+			return Lease{}, false, err
+		}
+		defer endLog()
+	}
 	if err := s.rm(p); err != nil {
 		return Lease{}, false, err
 	}
 	if err := createExclusive(p, body); err != nil {
 		return Lease{}, false, err
 	}
-	if !cur.Expired(now) {
-		// Taken while its deadline had NOT passed: only its inactivity justified
-		// it, so say so -- to the holder, who finds out on its next agentsync call
-		// instead of at a refused push, and in a log anyone can read.
-		s.recordTake(cur, owner, now)
+	if endLog != nil {
+		if err := s.appendTake(cur, owner, now); err != nil {
+			return Lease{}, false, fmt.Errorf("the lease on %s was taken from %s, but the take could not be recorded (%w): claim it again, which is re-entrant", cur.Resource, cur.Owner, err)
+		}
 	}
 	return l, true, nil
 }
@@ -370,9 +387,38 @@ type Take struct {
 
 func (s Store) takesPath() string { return filepath.Join(s.Dir, "takes.log") }
 
-// recordTake is best effort by design: the lease has already changed hands, and
-// failing the claim because a note could not be written would put it back.
-func (s Store) recordTake(prev Lease, to string, now time.Time) {
+// beginTake takes the take log's lock and checks what recordTake will write, so
+// that a take-over which could not be recorded is refused before the lease
+// moves. The caller releases the lock when the record is written.
+func (s Store) beginTake() (unlock func(), err error) {
+	unlock, err = s.lock(s.takesPath())
+	if err != nil {
+		return nil, fmt.Errorf("the take-over is refused because it could not be recorded: the lock on %s: %w", named(s.takesPath()), reason(err))
+	}
+	for _, p := range []string{s.takesPath(), s.takesPath() + ".1"} {
+		if li, lerr := os.Lstat(p); lerr == nil && !li.Mode().IsRegular() {
+			unlock()
+			return nil, fmt.Errorf("%w: the take-over is refused because it could not be recorded: %s is not a regular file this tool made; remove it by hand", ErrUnread, named(p))
+		}
+	}
+	return unlock, nil
+}
+
+// recordTake is beginTake, appendTake and the unlock as one step, for a caller
+// that holds no lock of the log yet.
+func (s Store) recordTake(prev Lease, to string, now time.Time) error {
+	end, err := s.beginTake()
+	if err != nil {
+		return err
+	}
+	defer end()
+	return s.appendTake(prev, to, now)
+}
+
+// appendTake writes the notice and the record of a take-over, under the lock
+// beginTake took. Whatever it cannot do is returned: the notice failing is
+// written INTO the record (Unnotified), the record failing is the error.
+func (s Store) appendTake(prev Lease, to string, now time.Time) error {
 	idle := now.Sub(prev.LastActive()).Round(time.Second)
 	t := Take{Resource: prev.Resource, From: prev.Owner, To: to, At: now, IdleFor: idle.String()}
 	// ⛔ THE NOTICE IS NOT AN ORDINARY MESSAGE. It is the only way the former
@@ -388,28 +434,30 @@ func (s Store) recordTake(prev Lease, to string, now time.Time) {
 		t.Unnotified = err.Error()
 	}
 	body, _ := json.Marshal(t) // a struct of strings and a time cannot fail to marshal
-	// Under the log's own lock, like the inbox: the size is read and the line is
-	// appended as one step, or sixteen takers all see room for one more.
-	unlock, lerr := s.lock(s.takesPath())
-	if lerr != nil {
-		return
-	}
-	defer unlock()
+	// Under the log's own lock (beginTake), like the inbox: the size is read and
+	// the line is appended as one step, or sixteen takers all see room for one more.
 	// O_NONBLOCK: a FIFO at takes.log must not stop the take-over that is
 	// recording itself; O_NOFOLLOW: nor may a symlink there append outside the
 	// store. And the log has a ceiling equal to what Takes reads, so nothing this
 	// program writes is ever unreadable. A log that has reached the ceiling is
-	// MOVED ASIDE to takes.log.1 (replacing the one before it), not refused: a
-	// full log used to drop every later record without a word.
-	if li, lerr := os.Lstat(s.takesPath()); lerr == nil && li.Mode().IsRegular() && li.Size()+int64(len(body))+1 > maxTakesFile {
-		_ = os.Rename(s.takesPath(), s.takesPath()+".1")
-	}
-	if f, err := os.OpenFile(s.takesPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock|openNoFollow, 0o644); err == nil {
-		if info, serr := f.Stat(); serr == nil && info.Mode().IsRegular() && info.Size()+int64(len(body))+1 <= maxTakesFile {
-			f.Write(append(body, '\n'))
+	// MOVED ASIDE to takes.log.1 (replacing the one before it: the last TWO logs
+	// are kept, older records are discarded at the rotation that replaces them),
+	// not refused.
+	if li, lerr := os.Lstat(s.takesPath()); lerr == nil && li.Size()+int64(len(body))+1 > maxTakesFile {
+		rename := os.Rename
+		if s.rename != nil {
+			rename = s.rename
 		}
-		f.Close()
+		if err := rename(s.takesPath(), s.takesPath()+".1"); err != nil {
+			return fmt.Errorf("the log %s is full and could not be moved aside: %w", named(s.takesPath()), reason(err))
+		}
 	}
+	f, err := os.OpenFile(s.takesPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock|openNoFollow, 0o644)
+	if err != nil {
+		return fmt.Errorf("the record cannot be written to %s: %w", named(s.takesPath()), reason(err))
+	}
+	_, werr := f.Write(append(body, '\n'))
+	return errors.Join(werr, f.Close())
 }
 
 // Takes reads the take-over log, oldest first. A missing log is no takes.
@@ -421,19 +469,24 @@ func (s Store) recordTake(prev Lease, to string, now time.Time) {
 // wrote is read whole. A longer one was made by someone else: its oldest lines
 // are cut, and if what remains holds no line break at all the answer is an
 // ErrUnread naming the file -- never an empty list.
+//
+// The log rotated aside (takes.log.1) is read first, so a record is not hidden by
+// the rotation that moved it; only the last TWO logs exist.
 func (s Store) Takes() ([]Take, error) {
-	b, err := readTail(s.takesPath(), maxTakesRead)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
 	var out []Take
-	for _, line := range splitLines(b) {
-		var t Take
-		if json.Unmarshal(line, &t) == nil {
-			out = append(out, t)
+	for _, p := range []string{s.takesPath() + ".1", s.takesPath()} {
+		b, err := readTail(p, maxTakesRead)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range splitLines(b) {
+			var t Take
+			if json.Unmarshal(line, &t) == nil {
+				out = append(out, t)
+			}
 		}
 	}
 	return out, nil
