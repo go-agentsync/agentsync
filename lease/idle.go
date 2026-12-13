@@ -387,18 +387,23 @@ type Take struct {
 
 func (s Store) takesPath() string { return filepath.Join(s.Dir, "takes.log") }
 
+// noUnlock is what beginTake hands back beside an error.
+func noUnlock() {}
+
 // beginTake takes the take log's lock and checks what recordTake will write, so
 // that a take-over which could not be recorded is refused before the lease
 // moves. The caller releases the lock when the record is written.
 func (s Store) beginTake() (unlock func(), err error) {
 	unlock, err = s.lock(s.takesPath())
 	if err != nil {
-		return nil, fmt.Errorf("the take-over is refused because it could not be recorded: the lock on %s: %w", named(s.takesPath()), reason(err))
+		// (Never a nil unlock beside an error: a caller that dropped its error check
+		// would die on the deferred call instead of failing an assertion.)
+		return noUnlock, fmt.Errorf("the take-over is refused because it could not be recorded: the lock on %s: %w", named(s.takesPath()), reason(err))
 	}
 	for _, p := range []string{s.takesPath(), s.takesPath() + ".1"} {
 		if li, lerr := os.Lstat(p); lerr == nil && !li.Mode().IsRegular() {
 			unlock()
-			return nil, fmt.Errorf("%w: the take-over is refused because it could not be recorded: %s is not a regular file this tool made; remove it by hand", ErrUnread, named(p))
+			return noUnlock, fmt.Errorf("%w: the take-over is refused because it could not be recorded: %s is not a regular file this tool made; remove it by hand", ErrUnread, named(p))
 		}
 	}
 	return unlock, nil

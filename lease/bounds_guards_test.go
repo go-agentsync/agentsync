@@ -14,15 +14,10 @@ func TestTailOfRefusesWhatItCannotStatOrRead(t *testing.T) {
 	if err := os.WriteFile(p, []byte("a\nb\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// A closed descriptor cannot be statted.
-	closed, err := os.Open(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	closed.Close()
-	if b, err := tailOf(closed, p, 1024); err == nil || b != nil {
-		t.Errorf("a closed file was read: %q, %v", b, err)
-	}
+	// (A stat that fails is held by value in
+	// TestAStatThatFailsIsReportedByTheTailAndTheRoomCheck: a real closed
+	// descriptor answers a nil FileInfo, so the mutant that drops the guard
+	// would crash here before any assertion spoke.)
 	// A write-only descriptor stats fine and cannot be read.
 	wo, err := os.OpenFile(p, os.O_WRONLY, 0)
 	if err != nil {
@@ -64,9 +59,6 @@ func TestInboxRoomRefusesWhatIsNotARegularFileOrIsFull(t *testing.T) {
 		t.Errorf("a line that exactly fits beside the reserve was refused: %v", err)
 	}
 	f.Close()
-	if err := inboxRoom(f, "o/r", 10, 0); err == nil {
-		t.Error("an inbox that could not be statted was accepted")
-	}
 	dev, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
 		t.Skip(err)

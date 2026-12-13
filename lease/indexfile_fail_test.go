@@ -50,6 +50,20 @@ func TestAnIndexWriteThatFailsAfterStagingLeavesTheIndexAndNoLitter(t *testing.T
 	}
 }
 
+// beginTake never hands back a nil unlock beside its error, so a caller that
+// forgot to check the error fails an assertion rather than crashing.
+func TestBeginTakeGivesACallableUnlockBesideItsError(t *testing.T) {
+	s := store(t, time.Unix(1000, 0))
+	if err := os.Mkdir(s.takesPath(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := s.beginTake()
+	if err == nil || unlock == nil {
+		t.Fatalf("beginTake = %v, %v, want an error and a callable unlock", unlock != nil, err)
+	}
+	unlock()
+}
+
 // A line whose "text" is a string but which is not JSON is dropped, and counted.
 func TestAMessageLineThatIsTornAfterItsTextIsCountedAsDropped(t *testing.T) {
 	s := store(t, time.Unix(1000, 0))
