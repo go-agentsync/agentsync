@@ -666,7 +666,7 @@ func memVerify(args []string) error {
 		// through to the repair below rewrote the index on an unread input.
 		reached, rerr := lineReached(r, reach)
 		if rerr != nil {
-			return fmt.Errorf("mem-verify: cannot tell whether %s is reached, so nothing was changed: %w", nm, rerr)
+			return fmt.Errorf("mem-verify: cannot tell whether %s is reached, so nothing was changed: %w", lease.Display(r.Name), rerr)
 		}
 		if strings.Contains(string(b), r.Line) && reached {
 			fmt.Printf("ok       %s\n", nm)
