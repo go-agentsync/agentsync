@@ -70,16 +70,45 @@ func TestAnotherSessionsExpiredClaimIsNotAHolder(t *testing.T) {
 	}
 }
 
-// ⛔ A lease the gate cannot read may be the holder's: allow and say so, never
-// "nobody holds it".
-func TestAnUnreadableLeaseMeansCannotRead(t *testing.T) {
+// A torn file is not a holder, here as everywhere else: leases are linked into
+// place whole, so a file that parses as nothing was never written by this tool.
+// The gate answers about the resource as if it were not there.
+func TestATornLeaseIsNotAHolderAtTheGate(t *testing.T) {
 	env, s := gateFixture(t)
 	if err := os.WriteFile(filepath.Join(s.Dir, "torn.lease"), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	denied, reason, errOut := ask(env, payload(t, me, "/", "ghmerge go-numerics/optimize 62"))
-	if denied || !strings.Contains(errOut, "unreadable") {
-		t.Fatalf("denied=%v (%s) stderr=%q", denied, reason, errOut)
+	denied, reason, _ := ask(env, payload(t, me, "/", "ghmerge go-numerics/optimize 62"))
+	if !denied || !strings.Contains(reason, "Claim it first") {
+		t.Fatalf("denied=%v reason=%q", denied, reason)
+	}
+	// And it does not drown out a real holder sitting beside it.
+	if _, err := s.Acquire("go-numerics/optimize", me, "", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if denied, reason, _ := ask(env, payload(t, me, "/", "ghmerge go-numerics/optimize 62")); denied {
+		t.Fatalf("my own claim was not seen past the torn file: %s", reason)
+	}
+}
+
+// ⛔ AND A LEASE THE GATE DECLINED TO READ REFUSES. This test asserted the
+// reverse -- allow, with a warning on stderr -- and that made the gate
+// switchable off by anyone: a 64 KiB file dropped in the shared claims
+// directory turned every session's publish gate into a pass-through, with the
+// only evidence on a stream nobody reads. Refusing is loud, names the file, and
+// one `rm` ends it.
+func TestALeaseTheGateDidNotReadRefuses(t *testing.T) {
+	env, s := gateFixture(t)
+	body := `{"resource":"go-numerics/optimize","owner":"` + them + `","expires":"2099-01-01T00:00:00Z"}` + strings.Repeat(" ", 64<<10)
+	if err := os.WriteFile(filepath.Join(s.Dir, "unread.lease"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	denied, reason, _ := ask(env, payload(t, me, "/", "ghmerge go-numerics/optimize 62"))
+	if !denied {
+		t.Fatalf("the gate waved a publish through over a file it never read: %q", reason)
+	}
+	if !strings.Contains(reason, "unread.lease") {
+		t.Errorf("the refusal must name the file, since removing it is the only way out: %q", reason)
 	}
 }
 

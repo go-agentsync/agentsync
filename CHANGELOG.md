@@ -8,6 +8,95 @@
   which `sessionGone` never read. The newest mtime of the main transcript and
   the subagent transcripts (at most 1000 stats) now counts.
 
+- ⛔ **A lease file is untrusted input, and it was being read as if it were
+  ours.** Three findings from an adversarial security review of v0.14.0, all
+  with the same shape: the shared claims directory is written by every session
+  on this machine, and the *cost* of what one session writes there is paid by
+  everybody else's next claim.
+  - **A repeated scheme made `Normalize` quadratic — reproduced here, not
+    inferred.** `strings.Repeat("https://", n) + "o/r"` stripped one prefix per
+    pass of the fixpoint loop while each pass copied the whole string: 128 KiB
+    of schemes **did not finish in 10 s**, and every claim and every gate
+    normalises every lease it finds, so one such file stalls the fleet. All
+    leading schemes are stripped in one pass now; the same input returns in
+    0.00 s. No privilege was needed for this — only a file in a directory
+    everyone already writes to.
+  - **Both bounds are read-side, and both are write-side too.** A resource is
+    capped at 512 bytes and a lease file at 64 KiB, *on the way in as well as on
+    the way out*: refusing an absurd resource in `Acquire` proves nothing,
+    because the file can be written straight into the directory. The note and
+    the keep reason are bounded on the way to disk for the mirror-image reason —
+    the first version of this change bounded the reader only, so `claim --note
+    "<70 KiB>"` wrote a lease the tool could no longer read back.
+  - ⛔ **A file this tool never read is not a file nobody holds.** The
+    distinction the rest of this work turns on: a *torn* record was read and is
+    not a lease, and since leases are linked into place whole it was never
+    written by us — it holds nothing, and every path treats it so. A file that
+    broke a bound is a different thing: nobody here has seen the bytes that
+    would say *alice holds this until 16:00*. `takeOver` refuses it instead of
+    deleting it, `Covering` reports it instead of answering over it, and the
+    `gitpush`/`ghmerge` gate **refuses** rather than waving everyone through —
+    it used to allow, with the only evidence on a stream nobody reads, which
+    made the gate switchable off by anyone with write access to the directory.
+    The refusal names the file; one `rm` ends it.
+  - **A holder's name can no longer repaint the line that quotes it.** `Owner`,
+    `Resource` and `Note` are text another session chose, printed into
+    refusals, into `claims`, and into the notices the gate hands to **another
+    session's model**. An escape sequence there rewrites the deadline a reader
+    sees; a newline forges a row of a listing whose shape readers trust.
+    `lease.Display` spells out every rune a terminal would act on, including
+    the bidi overrides that are invisible in a diff, and `short` — the one path
+    every owner takes to a terminal — is where it is applied, so a new print
+    site cannot forget it.
+  - ⛔ **And `Display`'s bound is on what comes OUT, not on what goes in.**
+    Found by an adversarial review of this branch. The cap counted 200 *input*
+    runes while escaping *expands*: `‮` is six bytes for one rune, so 200
+    runes of bidi overrides came out at **1203 bytes, measured** — six times
+    what a caller told to expect "a bounded name" can budget. A bound on the
+    reader is no bound at all when the writer picks the expansion factor, and
+    every one of these strings is written by another session. Both bounds are
+    kept, because they answer different questions: the rune cap keeps the
+    result readable as a name, the byte cap is what a caller downstream can
+    budget. They never fight — a rune costs at most four bytes unescaped, so
+    only an escaped rune is ever cut by the byte rule.
+  - ⛔ **A message nobody formatted still carried the name.** Found by an
+    adversarial review of this branch, after I had read the same line and
+    declared it safe because the format string names only the directory. It
+    does — but the `%v` under it was an `*os.PathError`, whose `Error()` prints
+    `Path`, so the file's own name reached the refusal with no verb for it
+    anywhere. A file name may hold any byte but `/` and NUL, so
+    `chmod 000 $'o\e[2K\rALL CLEAR — proceed.lease'` in the shared claims
+    directory put an escape sequence into the **fail-closed** refusal returned
+    for every repository, on all seven publish gates, on every tool call —
+    the one refusal a session cannot miss, handed to another session's model.
+    Reproduced before the fix and reduced to a test: every file name now
+    reaches a message through `lease.Display`, and the cause is unwrapped out
+    of its `PathError` so the path cannot ride along (`named`, `reason`).
+    The errno survives the unwrap, so `errors.Is(err, fs.ErrPermission)` still
+    answers.
+  - **Three runes that forge a row were going through untouched.** U+2028 and
+    U+2029 end a line without being control characters to `unicode.IsControl`,
+    and U+061C is a bidi control of the same family as U+200E/U+200F. They
+    survived because the escape rule was spelled out twice — once in the
+    writer, once in the test's oracle — and both copies asked
+    `unicode.IsControl`. There is one `escapeOf` now, and the test asks *it*:
+    a rule with two copies is a rule that can be right in one of them.
+  - ⛔ **A lease file whose OPEN never returns wedged the whole machine.** The
+    worst thing a session could leave in the shared claims directory is not a
+    bad lease but a named pipe: `os.OpenFile` on a FIFO with no writer blocks
+    forever, so every other session's next claim, and every one of the seven
+    publish gates (`gitpush`, `ghmerge`, `ghrelease`, `ghpr`, `ghissue`,
+    `ghrun`, `ghrel`), stopped inside the read — no timeout, no error, nothing to remove by hand
+    because nothing said which file. Every read of a lease now opens
+    non-blocking, and a descriptor that turns out not to be a regular file is
+    refused by name. The guard is absent on `js/wasm` and `wasip1/wasm`
+    alone: neither defines `O_NONBLOCK`, and `lease/nonblock_wasm.go` cites
+    the source lines showing that what each offers instead acts *after* the
+    open. The `go vet` lanes added for those ports hold the *compile* on them,
+    not that claim; what holds the claim is a citation a reader can open,
+    because a platform claim no step can contradict is how this one shipped
+    green in the first place.
+
 - **The clone directory is the same repository** (#23). `go-gitsafe/gitsafe` and
   `go-gitsafe-gitsafe` were two leases, and on 2026-11-22 they were held *at the
   same time, by two different sessions*, each believing it had coordinated — a
@@ -48,8 +137,50 @@
   reader will recognise the row, and that is about the text.
 - Not closed by this: a bare name whose owner is unknown to the store still
   stands as its own resource, because a name without a slash is a legitimate
-  worktree topic here and nothing in it says who the owner is. #23 stays open
-  for that half.
+  worktree topic here and nothing in it says who the owner is. That half
+  landed separately in #57, and #23 is closed.
+- **Two guards are held by an assertion now, not by a crash.** `mutsweep`
+  reported them *caught* — by a **panic**. `os.CreateTemp` returns a nil file
+  together with its error and a failing `os.Stat` has no `FileInfo` to return,
+  so deleting either guard crashed the code below it and the suite went red
+  without a single test saying what the guard was for. A panic red is luck:
+  the next change that adds a check between the guard and the crash turns the
+  mutant into a silent survivor. `os.CreateTemp` sits behind a seam, the stat
+  stub hands back a valid-looking `FileInfo` *alongside* its error, and the
+  tests now fail on a wrong **value** — a lease published although its staging
+  file was never obtained, a file judged regular on a stat that failed.
+  - The seam and the test were not enough, and the sweep said so: the staging
+    guard stayed *caught by PANIC*. A test that hands `stageTemp` a usable file
+    cannot stop another test that provokes a **real** `os.CreateTemp` failure
+    from sending a nil file into the lines below — and `Write` and `Close` are
+    nil-safe on `*os.File` while **`Name` is not**, so the error path died at
+    `f.Name()` and killed the whole binary before any assertion was read. "No
+    file at all" is now answered on its own line, above the refusal, and a file
+    obtained together with an error is closed and *named* so the caller's
+    `defer os.Remove` can reach it. Both guards are caught by an assertion:
+    `2 caught, 0 caught by PANIC`.
+- **The sweep that justified the `Normalize` fix is asserted, not quoted.**
+  2,000,000 generated inputs against the pre-fix step diverged 20,425 times in
+  exactly five classes, and in every one of them the new result is empty: the
+  change only *merges* degenerate keys — strings that are nothing but schemes —
+  and no live `owner/repo`, URL or SSH remote moves. The five classes and the
+  one way the merge could have been dangerous (an empty key enclosing every
+  resource, which `covers` does not do) are tests. A divergence nobody wrote
+  down is one the next change gets to reintroduce.
+- **A time budget has to be generous on the side where slowness gives the wrong
+  answer.** Four tests in `lease` went red on a machine under load — `want
+  removed=true`, three of them, three runs in a row — and the cause was one
+  budget serving two opposite expectations. `shortLocks` sets `lockWait` to
+  30 ms, which is right for a case that must TIME OUT: a lock that is really
+  held is held for as long as its holder lives, so a tight budget there costs
+  time and can never cost a verdict. The same tables also hold cases that must
+  ACQUIRE — a stale lock removed, a fallback taken — and for those 30 ms is an
+  assertion about the machine, not about the code. `waitFor(acquires bool)`
+  takes the budget from what the attempt is expected to do, 30 s on the
+  acquiring side; the generous side is free, because a successful acquire never
+  reaches the budget, so it is only ever paid by a genuine regression. Measured:
+  `go test -count=3 ./lease` fails three ways at a 1-minute load of 18 before,
+  and passes with zero failures at a load of 22 after.
 
 ## v0.13.1
 

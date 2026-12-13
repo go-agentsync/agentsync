@@ -366,6 +366,7 @@ func TestAbandonedLockIsRemovedAndAYoungLiveOneIsNot(t *testing.T) {
 		if err := os.Chtimes(p+".lock", c.age, c.age); err != nil {
 			t.Fatal(err)
 		}
+		waitFor(c.gone)
 		unlock, err := s.lock(p)
 		if c.gone != (err == nil) {
 			t.Errorf("%s: lock error %v, want removed=%v", name, err, c.gone)
@@ -430,6 +431,7 @@ func TestNoflockHolderIsJudgedLikeAnOExclLock(t *testing.T) {
 		if err := os.Chtimes(p+".lock", c.age, c.age); err != nil {
 			t.Fatal(err)
 		}
+		waitFor(c.gone)
 		unlock, err := s.lock(p)
 		if c.gone != (err == nil) {
 			t.Errorf("%s: lock error %v, want removed=%v", name, err, c.gone)
@@ -537,6 +539,7 @@ func TestLockFallsBackWhereFlockIsUnsupported(t *testing.T) {
 	}
 	lockStale = time.Second
 	ageLock(t, p+".lock")
+	waitFor(true)
 	unlock, err = s.lock(p)
 	if err != nil {
 		t.Fatalf("an old one is removed: %v", err)

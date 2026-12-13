@@ -455,8 +455,12 @@ func TestADirectoryThatCannotBeListedIsNotReadAsAConflict(t *testing.T) {
 	}
 	// Acquire never reaches the overlap check here -- it fails earlier, on
 	// making the directory -- so the decision itself is asked directly.
-	if got := s.overlapping(s.path("go-pdfkit/ops"), "go-pdfkit/ops", "alice", time.Unix(1000, 0)); got != nil {
+	got, oerr := s.overlapping(s.path("go-pdfkit/ops"), "go-pdfkit/ops", "alice", time.Unix(1000, 0))
+	if got != nil {
 		t.Errorf("an unlistable directory reported %+v as a holder", *got)
+	}
+	if oerr != nil {
+		t.Errorf("an unlistable directory was reported as an unreadable lease: %v", oerr)
 	}
 }
 

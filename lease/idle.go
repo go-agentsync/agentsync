@@ -282,9 +282,26 @@ func (s Store) takeOver(p string, body []byte, l Lease, owner string, now time.T
 	if errors.Is(rerr, os.ErrNotExist) {
 		return Lease{}, false, nil // gone since the create failed: try the create again
 	}
-	// Any other read error leaves cur the zero Lease, which has expired: an
-	// unreadable or half-written file is taken like a stale one rather than
-	// wedging the resource for ever.
+	if errors.Is(rerr, ErrUnread) {
+		// ⛔ A FILE WE DECLINED TO READ IS NOT A FILE NOBODY HOLDS. Below, any
+		// other read error leaves cur the zero Lease -- which has expired, so the
+		// file is removed and the resource taken. That is right for a torn record
+		// -- it was READ, and what came back was not a lease -- and WRONG for every
+		// file in ErrUnread, whose contents nobody here has seen: it may be a
+		// complete, live claim that merely broke a bound or sat on a disk that
+		// answered EIO. The size refusal was added to this package before this
+		// branch was, and for one commit it did exactly that: a holder with a long
+		// --note lost its lease silently, and not even takes.log recorded it.
+		//
+		// Refusing wedges the resource until a human removes the file. That is the
+		// lesser failure by a wide margin, and unlike the theft it is visible: the
+		// error names the file. agentsync itself can no longer write one (see
+		// fitsOnDisk), so reaching this means another program put it there.
+		return Lease{}, false, fmt.Errorf("%w: remove it by hand once you know what wrote it -- this tool will not take a resource over a file it did not read", rerr)
+	}
+	// Any other read error leaves cur the zero Lease, which has expired: a
+	// half-written file is taken like a stale one rather than wedging the
+	// resource for ever.
 	if cur.Owner == owner {
 		// Re-entrant: extend our own rather than fail.
 		l.Renewals = s.renewalsAfter(cur, l.Resource, owner)

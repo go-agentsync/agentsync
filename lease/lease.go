@@ -24,11 +24,68 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
+
+// MaxResourceLen bounds the resource a lease may name, and MaxLeaseFile bounds
+// the file it is read from.
+//
+// ⛔ A LEASE FILE IS UNTRUSTED INPUT. Any of the sessions sharing this machine
+// can write one, and every claim and every gate reads them ALL -- so the cost
+// of a hostile resource is paid by everybody else's next claim, not by the
+// session that wrote it. That is the whole shape of the denial here: no
+// privilege is needed, only a file in a directory everyone already writes to.
+//
+// 512 bytes is far past any repository this fleet names (the longest live row
+// is under 60) and still leaves room for a remote URL with a user and a host.
+// 64 KiB is the file: a lease is a dozen short fields, so anything larger is
+// not a lease that got big, it is something else.
+// MaxNoteLen bounds the free text a holder attaches to its own lease.
+//
+// ⛔ IT EXISTS BECAUSE THE READ BOUND ALONE MADE A LIVE LEASE STEALABLE. The
+// first version of this change bounded the file on the way IN and on the way
+// out, and bounded only `resource` at the writing end -- so `agentsync claim
+// o/r --note "<70 KiB>"` wrote a 71,900-byte lease that the tool could no
+// longer read back. `takeOver` maps every read error that is not ErrNotExist
+// onto the zero Lease, which has expired, so the next session REMOVED a live
+// claim and took the resource, its holder never told (`recordTake` runs only
+// for a lease that had not expired). Measured, not inferred: see
+// TestANoteTooLongForTheFileIsRefused and TestAnOversizeLeaseIsNotTakeable.
+//
+// The lesson is the rule now: a bound on a reader is a bound on its writer
+// too, or the reader's refusal becomes somebody else's licence.
+const (
+	MaxResourceLen = 512
+	MaxLeaseFile   = 64 << 10
+	MaxNoteLen     = 4 << 10
+)
+
+// ErrOversize marks a lease file this package refuses by SIZE rather than by
+// shape. It is not the same answer as a torn file, and the difference decides
+// whether a resource changes hands: a half-written record is replaced, a record
+// that is merely too big is left alone and reported, because nothing in it was
+// read and "I could not read it" is not "nobody holds it".
+var ErrOversize = fmt.Errorf("%w: oversize", ErrUnread)
+
+// ErrUnread is the larger class ErrOversize belongs to: a lease file that
+// EXISTS and whose contents this package never saw. A torn record is not in it
+// -- a torn record was read, and what came back was not a lease -- and that
+// distinction is the whole decision. A file we read and did not understand is
+// replaced; a file we never read is left alone and reported, because the bytes
+// that would have said "alice holds this until 16:00" are exactly the bytes we
+// do not have.
+//
+// Two things land here: the size refusals above, and an I/O failure part way
+// through a file already opened. The second one used to be treated as torn,
+// and a test asserted that it was right to take the resource -- which is how
+// `the disk went away` and `nobody is here` became the same answer.
+var ErrUnread = errors.New("lease: unread")
 
 // Lease is what a holder writes down about itself, so a later reader can decide
 // whether to wait, take over, or go elsewhere.
@@ -170,8 +227,22 @@ var normalizeStep = normalizeOnce
 
 func normalizeOnce(resource string) string {
 	s := strings.TrimSpace(resource)
-	for _, scheme := range []string{"https://", "http://", "ssh://", "git://"} {
-		s = strings.TrimPrefix(s, scheme)
+	// ⛔ STRIP EVERY LEADING SCHEME HERE, not one per outer pass. Written as a
+	// single TrimPrefix each, `https://https://…/o/r` lost one scheme per call
+	// to Normalize's fixpoint loop, and each call copied the whole string: 128
+	// KiB of repeated schemes did not finish in 10 s, measured, while a lease
+	// file holding it is one write away for any session on this machine and is
+	// re-read by every claim and every gate. The loop here ends because each
+	// turn removes at least one character.
+	for {
+		cut := s
+		for _, scheme := range []string{"https://", "http://", "ssh://", "git://"} {
+			cut = strings.TrimPrefix(cut, scheme)
+		}
+		if cut == s {
+			break
+		}
+		s = cut
 	}
 	// An SSH remote carries a user in front of the host, in either of the two
 	// shapes git uses: "user@host:owner/repo" and "user@host/owner/repo". The
@@ -293,6 +364,129 @@ func dashedBare(dashed, bare string) bool {
 	return len(dashed) > len(bare)+1 && strings.HasSuffix(dashed, "-"+bare)
 }
 
+// Display makes a string another session wrote safe to put on a terminal and
+// into the text a gate hands to a model.
+//
+// ⛔ WHO WRITES THIS TEXT. `Owner`, `Resource` and `Note` come out of a lease
+// file, and a lease file is written by one of the ~25 sessions sharing this
+// machine, from its own environment. Printed raw, an escape sequence in a name
+// repaints the refusal that quotes it -- a holder can make `claims` show a
+// deadline that is not the one in the file -- and a newline forges a whole
+// line of a listing whose shape readers trust. The gate's notices are worse
+// than cosmetic: they are read by ANOTHER SESSION'S MODEL, so a name is a
+// place to write instructions.
+//
+// What it does NOT do is reject: a refusal that cannot be printed is a session
+// unable to learn who holds what, so every rune a terminal would act on is
+// made visible instead, and the result is still recognisably the name. The
+// bound is on length, because an owner's name is not bounded anywhere else.
+//
+// ⛔ THE BOUND IS ON THE OUTPUT. It counted INPUT runes, and escaping EXPANDS:
+// `‮` is six bytes for one rune, so 200 runes of bidi overrides came out
+// at 1203 bytes, measured -- six times what the caller that reserved room for
+// "a bounded name" was told to expect. A reader bounded at the input is not
+// bounded at all, since the writer picks the expansion factor.
+//
+// Both bounds are kept, because they answer different questions. maxRunes is
+// what makes the result still READ as a name; maxBytes is what every caller
+// downstream can budget. They do not fight: a rune UTF-8 encodes in at most
+// four bytes, so 200 runes of any name a person would write always fit inside
+// 800 and only an escaped rune, which costs six, is ever cut by the byte rule.
+// The ceiling on the whole result is maxBytes plus the three bytes of "…".
+func Display(s string) string {
+	const maxRunes = 200
+	const maxBytes = 4 * maxRunes
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		esc := escapeOf(r)
+		cost := len(esc)
+		if esc == "" {
+			cost = utf8.RuneLen(r)
+		}
+		if n == maxRunes || b.Len()+cost > maxBytes {
+			b.WriteString("…")
+			break
+		}
+		n++
+		if esc == "" {
+			b.WriteRune(r)
+		} else {
+			b.WriteString(esc)
+		}
+	}
+	return b.String()
+}
+
+// named is how a lease file's own NAME enters an error message, and it is the
+// only way it may: the directory is world-writable, so another session chooses
+// those bytes, and a file name may hold ANY byte but '/' and NUL. The gate
+// prints these errors verbatim in a refusal returned for every repository, on
+// all seven publish gates, every tool call -- text handed to another session's
+// model. Display escapes what a terminal or a model would act on and bounds
+// the length; the rest of the message is ours, so it stays intact.
+func named(p string) string { return Display(filepath.Base(p)) }
+
+// reason is WHY an operation on a path failed, with the path taken out.
+//
+// ⛔ A MESSAGE NOBODY FORMATTED STILL CARRIES THE NAME. os wraps every failed
+// file operation in an *os.PathError, whose Error() prints Path -- so
+// `fmt.Errorf("%w: %w", ErrUnread, err)` published the full path of a file
+// another session named, without a single verb for it in the format string.
+// Callers name the file themselves, through named, and pass the cause here.
+// Unwrapping keeps the errno, so errors.Is(err, fs.ErrPermission) and friends
+// still answer.
+func reason(err error) error {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	return err
+}
+
+// escapeOf is the visible spelling of a rune a terminal or a model would act
+// on, and "" for a rune that is safe written as itself.
+//
+// It exists so that Display can MEASURE what a rune costs before committing to
+// it: the length of the escape is the cost, and no table has to agree with the
+// writing code about what that length is.
+func escapeOf(r rune) string {
+	switch {
+	case r == '\t':
+		return `\t`
+	case r == '\n':
+		return `\n`
+	case r == '\r':
+		return `\r`
+	case unicode.IsControl(r), isBidiOverride(r), isLineSeparator(r), r == unicode.ReplacementChar:
+		return fmt.Sprintf(`\u%04x`, r)
+	}
+	return ""
+}
+
+// isLineSeparator reports the two runes that END A LINE without being control
+// characters to unicode.IsControl: they are category Zl and Zp, so every test
+// written against IsControl passes them straight through.
+//
+// ⛔ They forge a row of a listing exactly as "\n" does, and that is the whole
+// reason Display escapes "\n". The text Display produces is also read by
+// another session's MODEL, and a line break is where an injected instruction
+// starts looking like a line of its own.
+func isLineSeparator(r rune) bool {
+	return r == 0x2028 || r == 0x2029
+}
+
+// isBidiOverride reports the runes that reorder the text around them. They are
+// not control characters to unicode.IsControl, and they are how a name is made
+// to read as something else entirely.
+// U+061C (ARABIC LETTER MARK) is one of them and was missing: it is a bidi
+// control of the same family as U+200E and U+200F, it is invisible, and no test
+// written against unicode.IsControl sees it either.
+func isBidiOverride(r rune) bool {
+	return (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) ||
+		r == 0x200f || r == 0x200e || r == 0x061c
+}
+
 // SameRepository reports whether two NORMALISED keys name one repository under
 // the spellings this machine produces: the qualified `owner/repo`, the bare
 // `repo`, and the clone directory `owner-repo`. It is symmetric, and it is
@@ -329,10 +523,10 @@ func SameRepository(a, b string) bool {
 // skipped it and the O_EXCL path never saw it either -- the claim went through
 // against a live holder. Comparing the file is what makes an old lease and a
 // new one meet.
-func (s Store) overlapping(target, key, owner string, now time.Time) *Lease {
+func (s Store) overlapping(target, key, owner string, now time.Time) (*Lease, error) {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {
-		return nil // a directory that cannot be listed is not a conflict
+		return nil, nil // a directory that cannot be listed is not a conflict
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".lease") {
@@ -343,6 +537,13 @@ func (s Store) overlapping(target, key, owner string, now time.Time) *Lease {
 			continue
 		}
 		l, err := s.read(p)
+		if errors.Is(err, ErrUnread) {
+			// Same rule as takeOver: a file we declined to read is not a file
+			// nobody holds. Here it is an ENCLOSING spelling -- an unreadable
+			// `o.lease` while this call claims `o/r` -- and skipping it is how a
+			// session walks past an organisation-wide claim it never read.
+			return nil, fmt.Errorf("%w: it may enclose %s; remove it by hand once you know what wrote it", err, key)
+		}
 		if err != nil {
 			continue // a torn file is not a holder
 		}
@@ -351,10 +552,10 @@ func (s Store) overlapping(target, key, owner string, now time.Time) *Lease {
 		}
 		if overlaps(Normalize(l.Resource), key) {
 			held := l
-			return &held
+			return &held, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // overlaps reports whether two normalised keys are one claim: one encloses the
@@ -408,6 +609,15 @@ func (s Store) Acquire(resource, owner, note string, ttl time.Duration) (Lease, 
 // AcquireKeep is Acquire with a reason the lease should survive a successful
 // publish (see ReleaseUnlessKept).
 func (s Store) AcquireKeep(resource, owner, note, keep string, ttl time.Duration) (Lease, error) {
+	if len(resource) > MaxResourceLen {
+		return Lease{}, fmt.Errorf("resource of %d bytes: no repository is named this, and every session reads every lease (limit %d)", len(resource), MaxResourceLen)
+	}
+	if len(note) > MaxNoteLen {
+		return Lease{}, fmt.Errorf("note of %d bytes (limit %d): every session reads this file, and one this tool cannot read back is taken for a dead lease", len(note), MaxNoteLen)
+	}
+	if len(keep) > MaxNoteLen {
+		return Lease{}, fmt.Errorf("keep reason of %d bytes (limit %d)", len(keep), MaxNoteLen)
+	}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return Lease{}, err
 	}
@@ -420,8 +630,15 @@ func (s Store) AcquireKeep(resource, owner, note, keep string, ttl time.Duration
 	if err != nil {
 		return Lease{}, err
 	}
+	if err := fitsOnDisk(body); err != nil {
+		return Lease{}, err
+	}
 	p := s.path(resource)
-	if held := s.overlapping(p, Normalize(resource), owner, now); held != nil {
+	held, err := s.overlapping(p, Normalize(resource), owner, now)
+	if err != nil {
+		return Lease{}, err
+	}
+	if held != nil {
 		return Lease{}, &Held{By: *held}
 	}
 	// ⛔ FIRST COME, FIRST SERVED (queue.go says why). Sessions waiting longer
@@ -498,40 +715,108 @@ func (s Store) acquire(p string, body []byte, l Lease, owner string, now time.Ti
 // atomic and refuses an existing name, so the lease is whole from the instant
 // it is visible.
 func createExclusive(p string, body []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(p), ".lease-*.tmp")
+	tmp, err := stageTemp(filepath.Dir(p), body)
+	defer os.Remove(tmp)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
+	return os.Link(tmp, p)
+}
+
+// stageTemp writes body to a file of its own in dir and returns that file's
+// path, closed and complete. Both paths that publish a lease go through it, so
+// both get the same staging name -- one os.CreateTemp picked.
+//
+// ⛔ The staging name must NOT be derived from the destination. `write` used to
+// stage at p+".tmp" and os.WriteFile it, in a directory every session on this
+// machine may write. A session that creates that name first, as a SYMLINK, is
+// then handed two things it should never get: the lease's bytes land on
+// whatever the symlink points at (os.WriteFile opens O_WRONLY|O_CREATE|O_TRUNC
+// and follows it), and the rename that follows moves our file onto the lease
+// path -- so a renewal becomes "truncate a file of the victim's choosing". The
+// resource at stake is a lock, but the primitive was a write to an arbitrary
+// path with the victim's rights. CreateTemp opens O_EXCL on a name nobody can
+// predict: the file is ours, or there is no file.
+//
+// The returned path is valid to os.Remove even when the error is non-nil; it is
+// empty only if no file was ever created, and os.Remove("") is a harmless
+// error the callers already ignore.
+func stageTemp(dir string, body []byte) (string, error) {
+	f, err := createTemp(dir, ".lease-*.tmp")
+	// No file at all is a different answer from a file we were told we did not
+	// get, and the two have to be separated HERE: os.File's Write and Close are
+	// nil-safe (they return ErrInvalid), but Name is not -- it reads f.name --
+	// so a nil file reaching the lines below panics on the error path, which is
+	// how the refusal underneath came to be held up by a crash instead of a
+	// test. Nothing was created, so there is nothing to name and nothing to
+	// remove.
+	if f == nil {
+		return "", err
+	}
+	if err != nil {
+		f.Close()
+		return f.Name(), err
+	}
 	if err := tmpWrite(f, body); err != nil {
 		f.Close()
-		return err
+		return f.Name(), err
 	}
 	if err := tmpClose(f); err != nil {
-		return err
+		return f.Name(), err
 	}
-	return os.Link(tmp, p)
+	return f.Name(), nil
 }
 
 // The three file operations a real filesystem cannot be made to fail portably
 // (a short write, a failing close, a rename that loses to a permission change
 // after the temporary was written). They are variables so a test can make them
 // fail; in production they are the plain os calls.
+// ⛔ createTemp is a var for a DIFFERENT reason: a real filesystem does make it
+// fail (a missing or read-only directory), and a test does provoke it that way.
+// os.CreateTemp returns a NIL file with its error, and that used to be the only
+// thing holding the refusal below up: deleting it sent a nil file into
+// f.Name(), which is the one os.File method that is not nil-safe, so the suite
+// died of a crash. `mutsweep` scored that as "caught by PANIC" -- luck, not a
+// test, and the next change that hands stageTemp a usable file would have
+// turned it into a survivor in silence. The nil case is now answered on its own
+// line, so a stub that returns a valid-looking file ALONGSIDE the error makes
+// the unguarded code sail past and produce a WRONG ANSWER -- a lease published
+// from a staging file the caller was told it never got -- which a test does
+// assert (notafile_test.go).
 var (
+	createTemp = os.CreateTemp
 	tmpWrite   = func(f *os.File, b []byte) error { _, err := f.Write(b); return err }
 	tmpClose   = func(f *os.File) error { return f.Close() }
 	renameFile = os.Rename
 )
+
+// fitsOnDisk is the last gate before a lease becomes a file: whatever the
+// per-field bounds let through, the RECORD must still be one this package can
+// read back. The field bounds above are the useful error message; this one is
+// the invariant, and it is checked on every path that writes -- a renewal
+// marshals the same fields a claim did, but a field added later would otherwise
+// reach the disk unmeasured.
+func fitsOnDisk(body []byte) error {
+	if int64(len(body)) > MaxLeaseFile {
+		return fmt.Errorf("%w: a lease of %d bytes is one this tool could not read back (limit %d), and an unreadable lease is not a lease", ErrOversize, len(body), MaxLeaseFile)
+	}
+	return nil
+}
 
 func (s Store) write(p string, l Lease) (Lease, error) {
 	body, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return Lease{}, err
 	}
-	// Write-then-rename so a reader never sees a half-written lease.
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+	if err := fitsOnDisk(body); err != nil {
+		return Lease{}, err
+	}
+	// Write-then-rename so a reader never sees a half-written lease, staged
+	// under a name of CreateTemp's choosing -- see stageTemp for why the
+	// obvious p+".tmp" was a hole.
+	tmp, err := stageTemp(filepath.Dir(p), body)
+	defer os.Remove(tmp)
+	if err != nil {
 		return Lease{}, err
 	}
 	if err := renameFile(tmp, p); err != nil {
@@ -541,7 +826,7 @@ func (s Store) write(p string, l Lease) (Lease, error) {
 }
 
 func (s Store) read(p string) (Lease, error) {
-	b, err := os.ReadFile(p)
+	b, err := readAtMost(p, MaxLeaseFile)
 	if err != nil {
 		return Lease{}, err
 	}
@@ -552,7 +837,86 @@ func (s Store) read(p string) (Lease, error) {
 	if l.Resource == "" || l.Owner == "" {
 		return Lease{}, errors.New("lease: incomplete record")
 	}
+	if len(l.Resource) > MaxResourceLen {
+		// ⛔ Not "truncate and carry on": a resource this long names nothing, and
+		// the readers of this record are every other session.
+		//
+		// It is ErrOversize and NOT the torn-file error, which is the whole point:
+		// this record parsed. Something wrote a complete lease here, and the one
+		// thing we must not do with a complete lease we declined to use is hand
+		// its resource to the next caller. See ErrOversize.
+		return Lease{}, fmt.Errorf("%w: resource of %d bytes exceeds %d", ErrOversize, len(l.Resource), MaxResourceLen)
+	}
 	return l, nil
+}
+
+// readAtMost reads p and refuses it past limit, rather than letting one file in
+// a shared directory decide how much memory every reader of that directory
+// spends. The file is opened once and read with one extra byte asked for, so
+// "exactly at the limit" is told from "larger than it" without a second stat --
+// which a writer could have changed in between anyway.
+// readAll is io.ReadAll; a test replaces it, because a read that fails PART
+// WAY through an open regular file is the case this error path exists for and
+// no input can provoke it here -- the same reason statFile and normalizeStep
+// are vars.
+var readAll = io.ReadAll
+
+// statOpen is (*os.File).Stat, as a var for the same reason readAll is one: a
+// stat of a descriptor we already hold open fails for no reason this package
+// can produce, and the branch below still has to be exercised.
+var statOpen = (*os.File).Stat
+
+func readAtMost(p string, limit int64) ([]byte, error) {
+	// ⛔ O_NONBLOCK, because the OPEN is the hazard, not the read. A .lease
+	// that is a FIFO -- or a symlink to one -- makes a plain os.Open block
+	// until somebody writes to the other end, and the sessions sharing this
+	// machine run this read from a gate hook on every tool call. One such file
+	// in the claims directory wedges the whole fleet, silently and without a
+	// refusal to point at: the opposite of the bounded, named refusal the rest
+	// of this file is built on. openNonBlock carries the flag, because js/wasm
+	// and wasip1/wasm define no O_NONBLOCK and this line said otherwise until
+	// a cross-build refuted it (2026-12-13); on Windows it is inert, and
+	// Windows has no mkfifo.
+	f, err := os.OpenFile(p, os.O_RDONLY|openNonBlock, 0)
+	if err != nil {
+		// A file that is not there is not a file we failed to read: the caller
+		// tells those apart (takeOver retries the create on ErrNotExist), so the
+		// sentinel is added to every OTHER reason an open fails -- a permission
+		// bit, a vanished mount -- which leave a lease sitting there unread.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, named(p), reason(err))
+	}
+	defer f.Close()
+	// A lease reaches its name one of two ways, and both put a REGULAR file
+	// there: createExclusive links one, write renames one. So a FIFO, a
+	// device, a socket or a directory at a lease's name was never written by
+	// this tool -- which places it with the torn record and NOT with the
+	// unread one. The distinction is the whole point of ErrUnread: it means
+	// "there may be a live holder behind bytes nobody has seen", and there is
+	// no holder behind a pipe. Returning it here would hand any session a way
+	// to freeze every gate with one mkfifo; returning the torn-file error
+	// instead lets the claim path take the name over, which is exactly what it
+	// does to any other file this tool did not write.
+	//
+	// The question is asked of the DESCRIPTOR, not the path, so nothing can be
+	// swapped in between the check and the read.
+	info, err := statOpen(f)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, named(p), reason(err))
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("lease: %s is %s, not a regular file, so this tool never wrote it", named(p), info.Mode().Type())
+	}
+	b, err := readAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, named(p), reason(err))
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%w: %s is larger than %d bytes", ErrOversize, named(p), limit)
+	}
+	return b, nil
 }
 
 // Release drops the lease if we hold it, and reports whether there was one to
@@ -603,11 +967,22 @@ func (s Store) Covering(resource string) ([]Lease, error) {
 			continue
 		}
 		l, err := s.read(filepath.Join(s.Dir, e.Name()))
+		if errors.Is(err, ErrUnread) {
+			// ⛔ A file nobody read may be the holder, and answering "nobody holds
+			// it" over it is a claim about bytes this tool never saw. The caller
+			// decides what to do with that -- the gate refuses rather than wave
+			// everyone through -- but it cannot decide what it is not told.
+			return nil, fmt.Errorf("lease %s is unreadable: %w", Display(e.Name()), err)
+		}
 		if err != nil {
-			// Unlike List, which skips a torn file to show the rest, this cannot:
-			// the unreadable one may be the holder, and answering "nobody holds
-			// it" over it is a claim about a file nobody read.
-			return nil, fmt.Errorf("lease %s is unreadable: %w", e.Name(), err)
+			// A torn file is skipped here exactly as List skips it, and this used
+			// to be the one place in the package that called it a holder. Leases
+			// are linked into place whole (see createExclusive), so a file that
+			// parses as nothing was never one of ours and holds nothing. Once the
+			// gate stopped failing open, that lone inconsistency was enough for a
+			// single stray non-JSON file in the shared directory to refuse every
+			// publish on this machine.
+			continue
 		}
 		k := Normalize(l.Resource)
 		// dashNames in this direction only: a lease written as the clone

@@ -123,18 +123,44 @@ func TestWriteReportsEveryWayItCanFail(t *testing.T) {
 	if _, err := s.write(p, Lease{Resource: "o/r", Owner: "a", Expires: year10000}); err == nil {
 		t.Error("encoded a deadline in year 10000")
 	}
-	// The temporary's name is taken by a directory.
-	if err := os.Mkdir(p+".tmp", 0o755); err != nil {
+	// The staging file cannot be created at all. Asked of the DIRECTORY and
+	// not of a name derived from p: the staging name is CreateTemp's to pick,
+	// which is what stops another session from planting a symlink at it.
+	if err := os.RemoveAll(s.Dir); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.write(p, Lease{Resource: "o/r", Owner: "a"}); err == nil {
-		t.Error("wrote through a directory")
+		t.Error("staged a lease in a directory that is not there")
 	}
-	if err := os.Remove(p + ".tmp"); err != nil {
+	if err := os.Mkdir(s.Dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// The rename into place fails.
 	boom := errors.New("boom")
+
+	// The staging file was created but could not be written. NOTHING else in the
+	// suite holds this one, and a mutation sweep is how that came out: every
+	// public path locks before it writes, and s.lock stages through tmpWrite as
+	// well, so a tmpWrite that fails stops Touch and Acquire at the LOCK --
+	// their tests assert the error and pass without s.write's own refusal ever
+	// running. What it protects is the record already on disk: without it a
+	// failed staging renames the empty staging file over a live lease and
+	// reports success, which is the holder's lease erased by a write that failed.
+	live, err := s.write(p, Lease{Resource: "o/r", Owner: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldWrite := tmpWrite
+	tmpWrite = func(*os.File, []byte) error { return boom }
+	_, werr := s.write(p, Lease{Resource: "o/r", Owner: "bob"})
+	tmpWrite = oldWrite
+	if !errors.Is(werr, boom) {
+		t.Errorf("a staging that failed to write must say so: %v", werr)
+	}
+	if back, rerr := s.read(p); rerr != nil || back.Owner != live.Owner {
+		t.Errorf("a failed staging replaced the lease: %+v %v", back, rerr)
+	}
+
+	// The rename into place fails.
 	old := renameFile
 	renameFile = func(string, string) error { return boom }
 	defer func() { renameFile = old }()
@@ -371,8 +397,23 @@ func TestListAndCoveringOnAbsentUnreadableAndTornDirectories(t *testing.T) {
 	if got, err := s.List(); err != nil || len(got) != 1 {
 		t.Errorf("List = %v, %v; a torn file must be skipped, not fatal", got, err)
 	}
-	if _, err := s.Covering("o/r"); err == nil || !strings.Contains(err.Error(), "torn.lease is unreadable") {
-		t.Errorf("Covering over a torn file = %v; it may be the holder, so it must not answer", err)
+	// Covering skips it exactly as List does, and still answers about alice.
+	// This asserted the reverse while Covering was the only place in the package
+	// that called a torn file a holder; see Covering's own comment.
+	got, err := s.Covering("o/r")
+	if err != nil {
+		t.Errorf("Covering over a torn file = %v; a file that parses as nothing was never one of ours", err)
+	}
+	if len(got) != 1 || got[0].Owner != "alice" {
+		t.Errorf("Covering = %+v; the torn file beside alice's lease must change nothing", got)
+	}
+	// What it never READ is the other answer: it refuses, and names the file.
+	big := `{"resource":"o/r","owner":"mallory","expires":"2099-01-01T00:00:00Z"}` + strings.Repeat(" ", MaxLeaseFile)
+	if err := os.WriteFile(filepath.Join(s.Dir, "unread.lease"), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Covering("o/r"); !errors.Is(err, ErrUnread) || !strings.Contains(err.Error(), "unread.lease") {
+		t.Errorf("Covering over a file it never read = %v; it may be the holder, so it must not answer", err)
 	}
 }
 

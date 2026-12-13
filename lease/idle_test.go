@@ -194,11 +194,34 @@ func TestConcurrentTakeAndTouch(t *testing.T) {
 
 // ---- the refusals: every error branch answers, none is silently skipped ----
 
+// shortLocks is the budget for an assertion that the lock EXCLUDES: the wait is
+// spent in full, and a lock that is really held is held for as long as its
+// holder lives, so a tight budget can cost time but never a wrong verdict.
+// A test that asserts the opposite must call waitFor before each attempt.
 func shortLocks(t *testing.T) {
 	t.Helper()
 	ts, tt := lockStale, lockWait
 	lockStale, lockWait = time.Hour, 30*time.Millisecond
 	t.Cleanup(func() { lockStale, lockWait = ts, tt })
+}
+
+// waitFor sets the budget from what the attempt is expected to do, because the
+// two expectations want OPPOSITE budgets and several tests here hold both in one
+// table. An attempt that must ACQUIRE (a stale lock removed, a fallback taken)
+// goes wrong when the machine is slower than the budget: 30ms is then an
+// assertion about this machine, not about the code, and it reported
+// "want removed=true" on three tests in three consecutive runs of this suite at
+// a 1-minute load of 18 on a host shared by ~25 sessions. An attempt that must
+// TIME OUT is the shortLocks case above. The generous side is free: the budget
+// is never reached when the attempt succeeds, so it is only ever paid by a
+// genuine regression, which is worth 30 seconds to be told about.
+// Callers must already hold shortLocks' cleanup, which restores lockWait.
+func waitFor(acquires bool) {
+	if acquires {
+		lockWait = 30 * time.Second
+		return
+	}
+	lockWait = 30 * time.Millisecond
 }
 
 func TestLockExcludesTimesOutAndReclaimsDebris(t *testing.T) {
@@ -214,6 +237,15 @@ func TestLockExcludesTimesOutAndReclaimsDebris(t *testing.T) {
 		t.Fatalf("a held lock must time out, got %v", err)
 	}
 	unlock()
+	// Every attempt below this line must ACQUIRE, so each one is budgeted by
+	// waitFor and not by shortLocks: 30ms is the budget for the timeout asserted
+	// above, and on an attempt that must succeed it asserts the SPEED OF THIS
+	// MACHINE instead of the code. This line was missing, and the stale-lock
+	// reclaim underneath failed at a 1-minute load of 21 -- "a stale lock must be
+	// reclaimed: lock held for over 30ms" -- which is the budget reporting itself
+	// as a defect in the lock. The comment on waitFor said all of this already;
+	// the call was simply not made here.
+	waitFor(true)
 	unlock, err = s.lock(p)
 	if err != nil {
 		t.Fatalf("a released lock must be takeable: %v", err)
@@ -328,19 +360,21 @@ func TestFailuresToWriteOrRemoveAreReported(t *testing.T) {
 	if _, err := s.Acquire("o/r", "alice", "", time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	// write goes through p+".tmp": a directory there makes it fail on every OS.
-	if err := os.Mkdir(s.path("o/r")+".tmp", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := s.Touch("o/r", "alice"); ok || err == nil {
+	// Both paths that publish a lease stage through tmpWrite, so failing it is
+	// the portable way to fail a write. This test used to put a directory at
+	// p+".tmp" instead -- which worked only because the staging name was
+	// derived from the lease's, the very property that let another session
+	// plant a symlink there (see stageTemp).
+	wboom := errors.New("short write")
+	oldWrite := tmpWrite
+	tmpWrite = func(*os.File, []byte) error { return wboom }
+	if ok, err := s.Touch("o/r", "alice"); ok || !errors.Is(err, wboom) {
 		t.Errorf("Touch with a failing write: %v %v", ok, err)
 	}
-	if _, err := s.Acquire("o/r", "alice", "again", time.Hour); err == nil {
-		t.Error("a renewal whose write failed must say so")
+	if _, err := s.Acquire("o/r", "alice", "again", time.Hour); !errors.Is(err, wboom) {
+		t.Errorf("a renewal whose write failed must say so: %v", err)
 	}
-	if err := os.Remove(s.path("o/r") + ".tmp"); err != nil {
-		t.Fatal(err)
-	}
+	tmpWrite = oldWrite
 
 	boom := errors.New("boom")
 	s.remove = func(string) error { return boom }

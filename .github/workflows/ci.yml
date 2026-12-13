@@ -117,6 +117,30 @@ jobs:
       # a platform that takes it.
       - name: vet for solaris
         run: GOOS=solaris GOARCH=amd64 go vet ./lease/
+      # ⛔ A target nobody compiles is a target that breaks. These two lanes
+      # exist because the FIFO guard reached for syscall.O_NONBLOCK, which
+      # neither wasm port defines, and the comment above that line asserted the
+      # flag was "defined for every GOOS we build for" -- an assertion no step
+      # in this file could contradict, so the break shipped green. The build is
+      # the test here: no unit test can express "this still compiles elsewhere".
+      - name: vet for js on wasm
+        run: GOOS=js GOARCH=wasm go vet ./...
+      - name: vet for wasip1 on wasm
+        run: GOOS=wasip1 GOARCH=wasm go vet ./...
+      # ⛔ SECOND occurrence of the same shape, found by review of the fix above:
+      # lease/fifo_unix_test.go named "aix" in a list its own comment called "the
+      # platforms whose syscall package HAS Mkfifo", and aix has none, so
+      # `GOOS=aix go vet ./lease/` was red at the very commit that exists to
+      # correct an unverified platform claim. `go build` stays green there (the
+      # file is a test), which is why only a vet lane can see it.
+      #
+      # These lanes are still a HAND-PICKED list, and that is the defect both
+      # occurrences share. The port-coverage question -- which of the 47 ports
+      # the toolchain knows does no lane declare -- belongs to buildscan, not to
+      # a list in this file; the design is with go-fleettools/fleettools. Until
+      # it lands, a port that breaks gets named here the day it breaks.
+      - name: vet for aix on ppc64
+        run: GOOS=aix GOARCH=ppc64 go vet ./lease/
 
       # ⛔ NOTHING HERE ASKED ABOUT VULNERABILITIES. This module has no
       # dependencies, which is exactly why it went unasked -- and the standard
