@@ -2,11 +2,14 @@
 
 ## Unreleased
 
-- **A subagent's activity keeps its session alive.** `claim -wait` dropped a
-  subagent's wait once the parent transcript had been quiet for the grace
-  period, because the subagent writes to `<session>/subagents/agent-*.jsonl`,
-  which `sessionGone` never read. The newest mtime of the main transcript and
-  the subagent transcripts (at most 1000 stats) now counts.
+## v0.21.0 - 2026-12-13
+
+- CI: `vulngate`'s flags are spelled with two dashes (`--go`) at both call sites,
+  so the lane no longer relies on the one-dash shim that warns it "will not
+  outlive the next major" (#66). The comment defending the `vulngate` pin was
+  rewritten to say which measurement answers "did the judge change" (a source
+  diff of the module-local closure) and which cannot (a sha256 of two binaries
+  is a one-way measure). No workflow logic changed.
 
 - ⛔ **A lease file is untrusted input, and it was being read as if it were
   ours.** Three findings from an adversarial security review of v0.14.0, all
@@ -97,48 +100,6 @@
     because a platform claim no step can contradict is how this one shipped
     green in the first place.
 
-- **The clone directory is the same repository** (#23). `go-gitsafe/gitsafe` and
-  `go-gitsafe-gitsafe` were two leases, and on 2026-11-22 they were held *at the
-  same time, by two different sessions*, each believing it had coordinated — a
-  third reading `claims` saw two unrelated rows, and a subagent waiting for one
-  of them was queued behind the key that was not in use. `bareNames` could not
-  see this pair: the dash form has no slash, so its last segment is the whole
-  string, which is why the collision outlived the fix that predicate was written
-  for. ⛔ The comparison is an **exact equality against a lease that already
-  exists** (`owner + "-" + repo`), never a split of the dashed name —
-  `go-tex-engine` reads as either `go-tex/engine` or `go/tex-engine`, and
-  splitting it would invent an owner. A worktree topic
-  (`go-gitsafe-gitsafe-githooks`), a deeper path and an unrelated repository
-  carrying a dash are all left alone, each with a test. `Covering` learned the
-  same spelling, so a session that claimed the clone directory is recognised as
-  the holder when it publishes.
-- **A refusal names the spelling the holder used** when it differs from the one
-  asked for. `held by 6899659a` is not an address: the row in `claims` is under
-  the holder's own words, and a session that cannot find it concludes the lease
-  is stale. This is the half that cost a subagent its wait, not the collision
-  itself.
-- **A publish releases the lease under whichever spelling it was taken.** Found
-  by an adversarial review of the branch above, and it was that branch's own
-  doing: the publish gate carried a *second copy* of the spelling rule, matching
-  the qualified and bare names only. So a session claiming `go-gitsafe-gitsafe`
-  had its claim refused to everyone else — the new rule working — and then kept
-  the lease through every merge it was taken for, until it went idle. The rule
-  now lives once, as `lease.SameRepository`, and the gate asks it. ⛔ The lesson
-  is not the dash form: it is that making two names equal in one place and not
-  the other is worse than leaving them unequal everywhere, because the half that
-  grants and the half that releases disagree about what is held.
-- **The spelling line speaks for the names `Normalize` unifies.** It was first
-  guarded by a *normalised* comparison, so it fell silent for exactly the pairs
-  normalisation makes equal — a holder on `github.com/go-gitsafe/gitsafe`,
-  `go-gitsafe/gitsafe.git`, `git@github.com:go-gitsafe/gitsafe` or a different
-  case, against a plain `go-gitsafe/gitsafe`. Those are the rows a refused
-  session is *least* able to recognise, because `claims` prints the resource as
-  the holder wrote it. The comparison is raw now: the question is whether the
-  reader will recognise the row, and that is about the text.
-- Not closed by this: a bare name whose owner is unknown to the store still
-  stands as its own resource, because a name without a slash is a legitimate
-  worktree topic here and nothing in it says who the owner is. That half
-  landed separately in #57, and #23 is closed.
 - **Two guards are held by an assertion now, not by a crash.** `mutsweep`
   reported them *caught* — by a **panic**. `os.CreateTemp` returns a nil file
   together with its error and a failing `os.Stat` has no `FileInfo` to return,
@@ -182,6 +143,114 @@
   `go test -count=3 ./lease` fails three ways at a 1-minute load of 18 before,
   and passes with zero failures at a load of 22 after.
 
+## v0.20.0 - 2026-12-13
+
+- Dependencies updated (#50, #63, #65), each with the matching pin in
+  `.github/workflows/ci.yml`. No code change.
+
+## v0.19.0 - 2026-11-29
+
+- `lease.Store.ReadLines` returns the lines together with the directory read
+  error and a count of queue files that exist but are torn, invalid or over
+  64 KiB, so a caller that reports (`go-agentsync/agentscope#40`) no longer
+  reads an unreadable queue as an empty one. `Lines()` is a wrapper and keeps its
+  signature. The claim path keeps its fail-open behaviour on purpose: a torn
+  queue must not wedge a resource. (#61)
+
+## v0.18.0 - 2026-11-29
+
+- **An organisation waiter can no longer be starved.** A `claim --wait` for the
+  organisation `o` that has waited longer than 2 minutes (`OrgWaitGrace`) now
+  makes new claims on any repository of `o` refuse with `QUEUED`, naming it;
+  existing leases are untouched and drain or expire. The block ends when the
+  waiter's place lapses and in any case 45 minutes after the grace
+  (`OrgWaitCap`), after which the wait is best effort again. (#55, #60)
+
+## v0.17.0 - 2026-11-29
+
+- **Hand-over hints and renewal warnings.** A refused `claim`, or a `claim
+  --wait` still in line after 5 minutes (`AGENTSYNC_HINT_AFTER`, printed once),
+  ends with the holder's `SendMessage` name; an unresolvable name prints as
+  `(unresolved)` and is never guessed. `claims` prints a `WARNING` under a lease
+  whose holder has renewed more than K times in a row (`--renewals K`, default
+  3) while another session waits; the count is stored in the lease. Nothing is
+  revoked. (#59)
+
+## v0.16.0 - 2026-11-28
+
+- **The per-lease file lock is an OS advisory lock** (`flock`; `LockFileEx` on
+  Windows) instead of a `.lock` file removed once it is old: it is released when
+  a session dies, even by `kill -9`. v0.15.x sessions still see it as held, so the old race
+  remains until every session runs v0.16.0 or later (README, "The file lock").
+  (#58)
+
+## v0.15.1 - 2026-11-28
+
+- A clone-directory lease (`o-r`) blocks the bare name (`r`), and the reverse,
+  including in the waiting line: a suffix test by whole segment, the dashed name
+  is never split. A worktree topic equal to a bare name is refused on purpose.
+  (#57)
+
+## v0.15.0 - 2026-11-28
+
+- **`claim --wait` is first come, first served.** A refused wait takes a place
+  in line (`locks/<resource>.queue`); when the lease lapses, is released or goes
+  idle only the session that has waited longest may take it, and anyone else is
+  refused with `QUEUED` and the names ahead. `claims` prints `in line:` under
+  each lease and a `free` row for a line on a resource nobody holds. (#42, #53)
+
+## v0.14.1 - 2026-11-27
+
+- **A subagent's activity keeps its session alive.** `claim -wait` dropped a
+  subagent's wait once the parent transcript had been quiet for the grace
+  period, because the subagent writes to `<session>/subagents/agent-*.jsonl`,
+  which `sessionGone` never read. The newest mtime of the main transcript and
+  the subagent transcripts (at most 1000 stats) now counts.
+
+## v0.14.0 - 2026-11-27
+
+- **The clone directory is the same repository** (#23). `go-gitsafe/gitsafe` and
+  `go-gitsafe-gitsafe` were two leases, and on 2026-11-22 they were held *at the
+  same time, by two different sessions*, each believing it had coordinated — a
+  third reading `claims` saw two unrelated rows, and a subagent waiting for one
+  of them was queued behind the key that was not in use. `bareNames` could not
+  see this pair: the dash form has no slash, so its last segment is the whole
+  string, which is why the collision outlived the fix that predicate was written
+  for. ⛔ The comparison is an **exact equality against a lease that already
+  exists** (`owner + "-" + repo`), never a split of the dashed name —
+  `go-tex-engine` reads as either `go-tex/engine` or `go/tex-engine`, and
+  splitting it would invent an owner. A worktree topic
+  (`go-gitsafe-gitsafe-githooks`), a deeper path and an unrelated repository
+  carrying a dash are all left alone, each with a test. `Covering` learned the
+  same spelling, so a session that claimed the clone directory is recognised as
+  the holder when it publishes.
+- **A refusal names the spelling the holder used** when it differs from the one
+  asked for. `held by 6899659a` is not an address: the row in `claims` is under
+  the holder's own words, and a session that cannot find it concludes the lease
+  is stale. This is the half that cost a subagent its wait, not the collision
+  itself.
+- **A publish releases the lease under whichever spelling it was taken.** Found
+  by an adversarial review of the branch above, and it was that branch's own
+  doing: the publish gate carried a *second copy* of the spelling rule, matching
+  the qualified and bare names only. So a session claiming `go-gitsafe-gitsafe`
+  had its claim refused to everyone else — the new rule working — and then kept
+  the lease through every merge it was taken for, until it went idle. The rule
+  now lives once, as `lease.SameRepository`, and the gate asks it. ⛔ The lesson
+  is not the dash form: it is that making two names equal in one place and not
+  the other is worse than leaving them unequal everywhere, because the half that
+  grants and the half that releases disagree about what is held.
+- **The spelling line speaks for the names `Normalize` unifies.** It was first
+  guarded by a *normalised* comparison, so it fell silent for exactly the pairs
+  normalisation makes equal — a holder on `github.com/go-gitsafe/gitsafe`,
+  `go-gitsafe/gitsafe.git`, `git@github.com:go-gitsafe/gitsafe` or a different
+  case, against a plain `go-gitsafe/gitsafe`. Those are the rows a refused
+  session is *least* able to recognise, because `claims` prints the resource as
+  the holder wrote it. The comparison is raw now: the question is whether the
+  reader will recognise the row, and that is about the text.
+- Not closed by this: a bare name whose owner is unknown to the store still
+  stands as its own resource, because a name without a slash is a legitimate
+  worktree topic here and nothing in it says who the owner is. That half
+  landed separately in #57, and #23 is closed.
 ## v0.13.1
 
 - ⛔ **v0.13.0 could not be installed, and nothing here could have noticed.**
