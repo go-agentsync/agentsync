@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -114,5 +116,31 @@ func TestATrackerWriteWithNoClaimAtAllIsAllowedSilently(t *testing.T) {
 	denied, reason, errText := ask(env, payload(t, me, "/work/opt", "ghissue go-numerics/optimize --new --title T --body-file f"))
 	if denied || strings.Contains(errText, "claimed") {
 		t.Fatalf("denied=%v reason=%q stderr=%q", denied, reason, errText)
+	}
+}
+
+// A claims store that is there but holds an oversize lease cannot be read in full:
+// the notice must say it could not tell who holds the repository, not stay
+// silent as if nobody did. The tracker write itself stays allowed.
+func TestATrackerWriteSaysWhenTheHolderCouldNotBeRead(t *testing.T) {
+	env, s := gateFixture(t)
+	if _, err := s.Acquire("go-numerics/optimize", them, "refbench", 45*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := os.ReadDir(s.Dir)
+	if err != nil || len(ents) == 0 {
+		t.Fatalf("no lease file to tear: %v", err)
+	}
+	for _, e := range ents {
+		if err := os.WriteFile(filepath.Join(s.Dir, e.Name()), make([]byte, 8<<20), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	denied, reason, errText := ask(env, payload(t, me, "/work/opt", "ghissue go-numerics/optimize --new --title T --body-file f"))
+	if denied {
+		t.Errorf("a tracker write was refused because the holder could not be read: %s", reason)
+	}
+	if !strings.Contains(errText, "could not tell who holds go-numerics/optimize") {
+		t.Errorf("the notice does not say the holder could not be read:\n%s", errText)
 	}
 }

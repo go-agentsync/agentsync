@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,6 +91,23 @@ func TestFoldPutsBothFilesBackWhenTheRecountCannotRead(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "hub.md")); string(got) != hub {
 		t.Errorf("the hub was not put back:\n%s", got)
+	}
+}
+
+// The size report after a successful fold re-reads the index; when that read
+// fails the command must say so, not print a size computed from nothing.
+func TestFoldReportsAFailedReReadOfTheFoldedIndex(t *testing.T) {
+	dir, _ := memEnv(t)
+	writeMem(t, dir, "hub.md", "# Hub\n\nCollects.\n")
+	writeMem(t, dir, "MEMORY.md", "# Memory index\n\n## Lessons\n- [b](b.md): one\n- [c](c.md): two\n")
+	writeMem(t, dir, "b.md", "# b\n")
+	writeMem(t, dir, "c.md", "# c\n")
+	old := readFoldedIndex
+	t.Cleanup(func() { readFoldedIndex = old })
+	readFoldedIndex = func(string) ([]byte, error) { return nil, errors.New("seam: re-read refused") }
+	err := memFold([]string{"--hub", "hub"})
+	if err == nil || !strings.Contains(err.Error(), "seam: re-read refused") {
+		t.Fatalf("a failed re-read of the folded index was not returned: %v", err)
 	}
 }
 

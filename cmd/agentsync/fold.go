@@ -22,6 +22,11 @@ import (
 // hand-editing. This command is that forty minutes.
 const readLimit = 24400
 
+// readFoldedIndex is how mem-fold re-reads the index after writing it; a
+// variable so a test can make that read fail, which no file arrangement can
+// (the same path was read a moment before).
+var readFoldedIndex = lease.ReadIndexFile
+
 // memFold moves one section's rows out of the index and into a hub file.
 //
 // A hub costs ONE index row for hundreds of memories, and the index reaches
@@ -129,7 +134,7 @@ func memFold(args []string) error {
 			len(lost), strings.Join(lost, " "))
 	}
 
-	after, err := lease.ReadIndexFile(*idx)
+	after, err := readFoldedIndex(*idx)
 	if err != nil {
 		return err
 	}
