@@ -135,8 +135,32 @@ func TestWriteReportsEveryWayItCanFail(t *testing.T) {
 	if err := os.Mkdir(s.Dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// The rename into place fails.
 	boom := errors.New("boom")
+
+	// The staging file was created but could not be written. NOTHING else in the
+	// suite holds this one, and a mutation sweep is how that came out: every
+	// public path locks before it writes, and s.lock stages through tmpWrite as
+	// well, so a tmpWrite that fails stops Touch and Acquire at the LOCK --
+	// their tests assert the error and pass without s.write's own refusal ever
+	// running. What it protects is the record already on disk: without it a
+	// failed staging renames the empty staging file over a live lease and
+	// reports success, which is the holder's lease erased by a write that failed.
+	live, err := s.write(p, Lease{Resource: "o/r", Owner: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldWrite := tmpWrite
+	tmpWrite = func(*os.File, []byte) error { return boom }
+	_, werr := s.write(p, Lease{Resource: "o/r", Owner: "bob"})
+	tmpWrite = oldWrite
+	if !errors.Is(werr, boom) {
+		t.Errorf("a staging that failed to write must say so: %v", werr)
+	}
+	if back, rerr := s.read(p); rerr != nil || back.Owner != live.Owner {
+		t.Errorf("a failed staging replaced the lease: %+v %v", back, rerr)
+	}
+
+	// The rename into place fails.
 	old := renameFile
 	renameFile = func(string, string) error { return boom }
 	defer func() { renameFile = old }()
