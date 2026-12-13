@@ -246,6 +246,9 @@ func TestNothingIsAppendedWhenTheLockCannotBeTaken(t *testing.T) {
 		end()
 		t.Error("beginTake went ahead without the log's lock")
 	}
+	if err := s2.recordTake(Lease{Resource: "o/r", Owner: "alice"}, "bob", at); err == nil {
+		t.Error("recordTake wrote without the log's lock")
+	}
 	if n := fileSize(t, s2.takesPath()); n != -1 {
 		t.Errorf("an unlocked recordTake left %d bytes in takes.log", n)
 	}
