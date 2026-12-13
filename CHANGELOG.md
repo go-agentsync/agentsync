@@ -99,6 +99,19 @@
     not that claim; what holds the claim is a citation a reader can open,
     because a platform claim no step can contradict is how this one shipped
     green in the first place.
+  - ⛔ **The same shape a second time, at the commit that corrects the first.**
+    A review of the fix above found `lease/fifo_unix_test.go` naming `aix` in a
+    list its own comment called "the platforms whose syscall package HAS
+    `Mkfifo`" — and `syscall` has none there, so `GOOS=aix go vet ./lease/` was
+    red at the very commit whose purpose is to end unverified platform claims.
+    `go build` stays green on it (the file is a test), which is why only a vet
+    lane sees it. A third lane, `vet for aix on ppc64`, was added with the two
+    wasm ones; that makes **three** lanes in this release, all three a
+    hand-picked list, which is the defect the two occurrences share. The
+    port-coverage question — which of the ports the toolchain knows no lane
+    declares — belongs to a tool (`buildscan`, design with
+    `go-fleettools/fleettools`), not to a list in `ci.yml`; until it lands, a
+    port that breaks gets named there the day it breaks.
 
 - **Two guards are held by an assertion now, not by a crash.** `mutsweep`
   reported them *caught* — by a **panic**. `os.CreateTemp` returns a nil file
@@ -145,10 +158,14 @@
 
 ## v0.20.0 - 2026-12-13
 
-- Dependencies updated (#50, #63, #65), each with the matching pin in
-  `.github/workflows/ci.yml`: the Go directive goes from 1.27.4 to 1.27.5,
-  agentscope to v0.27.0, gitsafe to v0.92.0, `x/mod` to v0.44.0 and `x/sys` to
-  v0.51.0. No code change.
+- Dependencies updated (#50, #63, #65): in `go.mod`, the Go directive goes from
+  1.27.4 to 1.27.5, agentscope to v0.27.0, gitsafe to v0.92.0, `x/mod` to
+  v0.44.0 and `x/sys` to v0.51.0; in `.github/workflows/ci.yml`, three lines, all
+  of them `go-fleettools/fleettools` — covblocks v0.157.0 to v0.226.0 and
+  vulngate v0.156.0 to v0.226.0 in both of the jobs that install it. The Go
+  directive has no second place to match: the workflow reads
+  `go-version-file: go.mod`, so `go.mod` is the only pin there is. No code
+  change.
 
 ## v0.19.0 - 2026-11-29
 
@@ -252,7 +269,10 @@
 - Not closed by this: a bare name whose owner is unknown to the store still
   stands as its own resource, because a name without a slash is a legitimate
   worktree topic here and nothing in it says who the owner is. That half
-  landed separately in #57, and #23 is closed.
+  landed separately in #57, released in **v0.15.1** — two releases after this
+  one, so a reader of this entry alone does not have that half; #23 was closed
+  on 2026-11-29, two days after this tag, and by that commit, not by this
+  release.
 
 ## v0.13.1 - 2026-11-23
 
