@@ -419,10 +419,18 @@ func TestListAndCoveringOnAbsentUnreadableAndTornDirectories(t *testing.T) {
 	}
 	// What it never READ is the other answer: it refuses, and names the file.
 	big := `{"resource":"o/r","owner":"mallory","expires":"2099-01-01T00:00:00Z"}` + strings.Repeat(" ", MaxLeaseFile)
-	if err := os.WriteFile(filepath.Join(s.Dir, "unread.lease"), []byte(big), 0o644); err != nil {
+	// A file whose NAME cannot be about "o/r" is not a refusal of it ...
+	if err := os.WriteFile(filepath.Join(s.Dir, "stranger.lease"), []byte(big), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Covering("o/r"); !errors.Is(err, ErrUnread) || !strings.Contains(err.Error(), "unread.lease") {
+	if got, err := s.Covering("o/r"); err != nil || len(got) != 1 {
+		t.Errorf("Covering over an unread file of another name = %v, %v; it must not refuse o/r", got, err)
+	}
+	// ... one that may be, is.
+	if err := os.WriteFile(filepath.Join(s.Dir, "o-r-unread.lease"), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Covering("o/r"); !errors.Is(err, ErrUnread) || !strings.Contains(err.Error(), "o-r-unread.lease") {
 		t.Errorf("Covering over a file it never read = %v; it may be the holder, so it must not answer", err)
 	}
 }

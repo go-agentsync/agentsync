@@ -237,7 +237,7 @@ func (s Store) Leave(resource, owner string) error {
 	// Asked first, before anything is changed: a queue file that was refused may
 	// be this owner's place under another spelling, and Leave must not report
 	// success having left only part of it.
-	others, err := s.otherQueues(own)
+	others, err := s.otherQueues(own, Normalize(resource))
 	if err != nil {
 		return err
 	}
@@ -398,7 +398,7 @@ func (s Store) merged(resource string) ([]Waiter, error) {
 		return nil, err
 	}
 	key := Normalize(resource)
-	others, err := s.otherQueues(own)
+	others, err := s.otherQueues(own, key)
 	if err != nil {
 		return nil, err
 	}
@@ -446,8 +446,11 @@ func (s Store) grantable(w Waiter, now time.Time) bool {
 // caller's: skipping it let 601 waiters under go-x/tool read as "nobody waits"
 // for tool, and the next claim was granted over them. A torn file is still no
 // line (it was READ, and held no queue); a refused one stops the claim, by name.
-func (s Store) otherQueues(skip string) (map[string][]Waiter, error) {
-	out, _, refused, derr := s.scanQueues(skip, 0)
+//
+// key is the normalised resource the caller asks about: a refused file whose
+// name cannot be about it is not an error for THIS resource (fileMayConcern).
+func (s Store) otherQueues(skip, key string) (map[string][]Waiter, error) {
+	out, _, refused, derr := s.scanQueues(skip, key, 0)
 	if refused != nil {
 		return out, refused
 	}
@@ -466,7 +469,11 @@ func (s Store) otherQueues(skip string) (map[string][]Waiter, error) {
 //
 // refused is the first file this tool declined to read (ErrUnread, which
 // includes ErrOversize), as opposed to one it read and found torn.
-func (s Store) scanQueues(skip string, limit int64) (out map[string][]Waiter, unread int, refused, err error) {
+//
+// key scopes refused: a file whose NAME cannot be about key (fileMayConcern) is
+// counted in unread but does not make the call refuse, so one stray unreadable
+// queue no longer stops every claim on the machine. An empty key concerns all.
+func (s Store) scanQueues(skip, key string, limit int64) (out map[string][]Waiter, unread int, refused, err error) {
 	out = map[string][]Waiter{}
 	entries, err := os.ReadDir(s.Dir)
 	for _, e := range entries {
@@ -477,7 +484,7 @@ func (s Store) scanQueues(skip string, limit int64) (out map[string][]Waiter, un
 		ws, rerr := s.readQueueStrict(qp, limit)
 		if rerr != nil {
 			unread++
-			if refused == nil && errors.Is(rerr, ErrUnread) {
+			if refused == nil && errors.Is(rerr, ErrUnread) && s.fileMayConcern(e.Name(), key) {
 				refused = rerr
 			}
 			continue
@@ -525,7 +532,7 @@ func (s Store) Lines() map[string][]Waiter {
 func (s Store) ReadLines() (lines map[string][]Waiter, unread int, err error) {
 	lines = map[string][]Waiter{}
 	now := s.now()
-	qs, unread, _, err := s.scanQueues("", maxQueueFile)
+	qs, unread, _, err := s.scanQueues("", "", maxQueueFile)
 	for _, ws := range qs {
 		if l := live(ws, now); len(l) > 0 && l[0].Resource != "" {
 			lines[l[0].Resource] = l

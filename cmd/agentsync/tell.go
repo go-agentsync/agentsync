@@ -175,7 +175,7 @@ func tell(args []string) error {
 	if ls, err := s.List(); err == nil && !knownResource(ls, resource) && sessionIDLike.MatchString(resource) {
 		return fmt.Errorf("%s is a session id, not a resource: a message left on it reaches nobody%s.\n"+
 			"Leave it on a repository that session holds -- `agentsync claims` names them -- and say who it is for in the text.\n%s",
-			resource, holdsWhat(ls, resource), tellUsage)
+			lease.Display(resource), holdsWhat(ls, resource), tellUsage)
 	}
 
 	if _, err := s.Tell(resource, owner(), text); err != nil {
@@ -190,27 +190,27 @@ func tell(args []string) error {
 	// Who it reached, said plainly either way.
 	ls, unread, err := s.Inventory()
 	if err != nil {
-		fmt.Printf("told     %s (who holds it could not be read: %v)\n", resource, err)
+		fmt.Printf("told     %s (who holds it could not be read: %v)\n", lease.Display(resource), lease.Display(err.Error()))
 		return nil
 	}
 	now := time.Now()
 	for _, l := range ls {
 		if l.Resource == resource && !l.Expired(now) {
 			fmt.Printf("told     %s — %s holds it until %s and will see this on their next claim or release\n",
-				resource, short(l.Owner), l.Expires.Format("15:04:05"))
+				lease.Display(resource), short(l.Owner), l.Expires.Format("15:04:05"))
 			return nil
 		}
 	}
 	// ⛔ Unread is not absent: List skips a lease file it could not read, so
 	// "NOBODY" would be a verdict about files nobody looked at.
 	if len(unread) > 0 {
-		fmt.Printf("told     %s — no READABLE lease holds it, but %d lease file(s) could not be read, so someone may:\n", resource, len(unread))
+		fmt.Printf("told     %s — no READABLE lease holds it, but %d lease file(s) could not be read, so someone may:\n", lease.Display(resource), len(unread))
 		for _, u := range unread {
 			fmt.Printf("         unread: %s\n", lease.Display(u.Error()))
 		}
 		return nil
 	}
-	fmt.Printf("told     %s — NOBODY holds it right now, so this waits for whoever claims it next\n", resource)
+	fmt.Printf("told     %s — NOBODY holds it right now, so this waits for whoever claims it next\n", lease.Display(resource))
 	return nil
 }
 
@@ -274,11 +274,11 @@ func messages(args []string) error {
 	}
 	resource := rest[0]
 
-	live, dropped, err := store().Messages(resource, *maxAge)
+	live, dropped, evicted, err := store().MessagesEvicted(resource, *maxAge)
 	if err != nil {
 		return err
 	}
-	if len(live) == 0 && dropped == 0 {
+	if len(live) == 0 && dropped == 0 && evicted == 0 {
 		fmt.Printf("nothing has been said about %s\n", lease.Display(resource))
 		return nil
 	}
@@ -287,6 +287,9 @@ func messages(args []string) error {
 	}
 	if dropped > 0 {
 		fmt.Fprintf(os.Stderr, "%d older or unreadable message(s) not shown; --max-age 0 for all\n", dropped)
+	}
+	if evicted > 0 {
+		fmt.Fprintf(os.Stderr, "%d older message line(s) were not read at all: only the newest are, and --max-age does not bring them back; forget clears the inbox\n", evicted)
 	}
 	return nil
 }

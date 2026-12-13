@@ -45,7 +45,8 @@ holder and expiry) or when nobody does ("claim it first" — an expired claim is
 no claim). It allows when this session holds it, an organisation claim covering
 the repository counting. The session is `AGENTSYNC_OWNER`, else the payload's
 `session_id`, else `CLAUDE_CODE_SESSION_ID` — the identity `claim` writes under.
-A refusal is not a verdict: an unreadable payload, claims directory or remote,
+A refusal is not a verdict: an unreadable payload (one over 16 MiB is unread),
+claims directory or remote,
 an unknown session, or `ghrelease backfill` all allow, and say so on stderr.
 A gated program counts where it is the COMMAND (first word after assignments and
 wrappers such as `sudo`, `timeout`, `xargs`, `nice`, `env`), or inside `bash -c`,
@@ -511,10 +512,15 @@ proves nothing about a file that was never written through this tool:
     is not a regular file) is refused, naming the file, before the lease moves.
   - **Queue.** At most 64 KiB. A queue file past that (an older version wrote
     it without a bound), or one that is not a regular file, is refused by name
-    by `wait`, `leave`, `claim` and `claims` alike -- also when it is the line of
-    ANOTHER spelling, since its resource cannot be read and cannot be ruled out
-    as the one asked for -- and left as it is: inspect it and remove it by hand.
-    A torn queue is still read as empty.
+    by `wait`, `leave` and `claim` for the resources its name MAY be about
+    (file names are lossy, so that is the same name, a prefix or suffix of it at
+    a `-`, or a name too long to tell) -- and left as it is: inspect it and
+    remove it by hand. A file whose name cannot concern the resource asked for
+    is counted in `claims` but does not stop `wait`, `claim` or the publish gate
+    for that resource.
+    `claims` lists what it could read, then says `UNREAD   N queue file(s) could
+    not be read` on a line of its own and exits 1: the list is never silently
+    short. A torn queue is still read as empty.
   - **Session record file** (`sessions/<owner>.json`, used by `mem-add` and
     `mem-verify`). At most 1 MiB for both reader and writer, read without
     blocking, and replaced atomically through a temporary of an unpredictable
@@ -523,12 +529,13 @@ proves nothing about a file that was never written through this tool:
   - **Lock files.** `<name>.lock` and `<name>.lock.flock` must be regular files
     this tool made. A directory or a link at either name is a named error
     ("remove it by hand"), not a wait; the sidecar is opened with `O_NOFOLLOW`
-    where the platform has it (darwin, linux, the BSDs, solaris, illumos and
-    aix), so a dangling link cannot make the tool create its target outside the
-    store. The inbox and `takes.log` are opened the same way. **On Windows,
-    js/wasm and wasip1 that flag does not exist and Windows follows a link at
-    the final name: there the protection is only the regular-file check made
-    before the write and the permissions of the store's directory.**
+    where the platform has it (darwin, linux, the BSDs, solaris, illumos, aix
+    and wasip1), so a dangling link cannot make the tool create its target
+    outside the store. The inbox and `takes.log` are opened the same way, and
+    `takes` reads `takes.log` through the same open. **On Windows, js/wasm and
+    plan9 that flag does not exist (`lease/nofollow_other.go`) and a link at the
+    final name is followed: there the protection is only the regular-file check
+    made before the write and the permissions of the store's directory.**
   - **`tell -f <file>`** opens without blocking, refuses anything that is not a
     regular file by name (a FIFO no longer hangs the command), and reads at
     most 16 KiB plus one byte of any file, refusing it when there was more.

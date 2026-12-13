@@ -17,6 +17,22 @@ import (
 	"github.com/go-gitsafe/gitsafe/shellcmd"
 )
 
+// maxHookPayload bounds the hook payload read from stdin. A payload is a tool
+// call (and, after, its response), far below this; whatever feeds the pipe does
+// not get to choose how much of the hook's memory it takes.
+const maxHookPayload = 16 << 20
+
+// readPayload reads stdin up to maxHookPayload bytes and REFUSES a longer one:
+// a prefix would be parsed as a different, shorter payload, and the caller reads
+// every error as "could not read" and acts on that.
+func readPayload(stdin io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(stdin, maxHookPayload+1))
+	if err == nil && len(b) > maxHookPayload {
+		return nil, fmt.Errorf("the hook payload is over %d bytes", maxHookPayload)
+	}
+	return b, err
+}
+
 // gate refuses a publishing command aimed at a repository whose claim the
 // session does not hold.
 //
@@ -164,7 +180,7 @@ func gateHook(stdin io.Reader, out, errOut io.Writer, env gateEnv) {
 			RunInBackground any `json:"run_in_background"`
 		} `json:"tool_input"`
 	}
-	b, err := io.ReadAll(stdin)
+	b, err := readPayload(stdin)
 	if err != nil || json.Unmarshal(b, &p) != nil {
 		fmt.Fprintln(errOut, "agentsync gate: could not read the hook payload; allowing (a refusal is not a verdict)")
 		return

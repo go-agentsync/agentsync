@@ -136,7 +136,7 @@ func gatePost(stdin io.Reader, out, errOut io.Writer, env gateEnv) {
 			Command string `json:"command"`
 		} `json:"tool_input"`
 	}
-	b, err := io.ReadAll(stdin)
+	b, err := readPayload(stdin)
 	if err != nil || json.Unmarshal(b, &p) != nil {
 		fmt.Fprintln(errOut, "agentsync gate --post: could not read the hook payload; releasing nothing")
 		return

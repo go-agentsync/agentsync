@@ -88,6 +88,55 @@ func TestClaimsSaysUnreadAndNeverNobodyForAFileItCouldNotRead(t *testing.T) {
 	}
 }
 
+// A bound that drops what it refused is a short list that looks complete: the
+// count of queue files claims could not read must reach the terminal, on a line
+// of its own, with a non-zero exit -- and the control (all readable) must not.
+func TestClaimsSaysHowManyQueueFilesItCouldNotRead(t *testing.T) {
+	sandbox(t, "alice-1111")
+	s := store()
+	if _, err := s.Wait("o/r", "bob-2222", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	out := capture(t, func() { err = claims(nil) })
+	if err != nil || strings.Contains(out, "UNREAD") || !strings.Contains(out, "in line") {
+		t.Fatalf("control: all queues readable, got %v:\n%s", err, out)
+	}
+	for _, n := range []string{"big1.queue", "big2.queue"} {
+		if err := os.WriteFile(filepath.Join(s.Dir, n), bytes.Repeat([]byte("x"), 70000), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out = capture(t, func() { err = claims(nil) })
+	if err != exitError(1) {
+		t.Errorf("claims exited %v with 2 unread queue files; want exit status 1", err)
+	}
+	if !strings.Contains(out, "UNREAD   2 queue file(s) could not be read") {
+		t.Errorf("the count of unread queue files did not reach the caller:\n%s", out)
+	}
+	if !strings.Contains(out, "o/r") {
+		t.Errorf("the readable line was dropped:\n%s", out)
+	}
+}
+
+// With nothing else to list, an unread queue is still said, and is not "no
+// resource is claimed".
+func TestClaimsSaysAnUnreadQueueWhenNothingElseIsListed(t *testing.T) {
+	sandbox(t, "alice-1111")
+	s := store()
+	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dir, "big.queue"), bytes.Repeat([]byte("x"), 70000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	out := capture(t, func() { err = claims(nil) })
+	if err != exitError(1) || strings.Contains(out, "no resource is claimed") || !strings.Contains(out, "UNREAD   1 queue file(s)") {
+		t.Errorf("got %v:\n%s", err, out)
+	}
+}
+
 func TestClaimsPrintsAFreeLineResourceInert(t *testing.T) {
 	sandbox(t, "alice-1111")
 	s := store()

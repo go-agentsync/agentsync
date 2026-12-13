@@ -52,6 +52,12 @@ func TestAnOversizeQueueOfAnotherSpellingIsRefusedNotSkipped(t *testing.T) {
 			_, err = s.Line(c.mine)
 			refused("Line", err)
 
+			// The refusal must REACH the caller of the listing: a bound that
+			// drops what it refused is a short list that looks complete.
+			if _, unread, _ := s.ReadLines(); unread != 1 {
+				t.Errorf("ReadLines reported %d unread queue file(s) for one oversize file; want 1", unread)
+			}
+
 			got, err := os.ReadFile(qp)
 			if err != nil || !bytes.Equal(got, body) {
 				t.Errorf("the oversize queue was changed by a refused call: %d -> %d bytes, %v", len(body), len(got), err)

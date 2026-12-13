@@ -191,6 +191,22 @@ func hasTextString(line []byte) bool {
 //
 // A maxAge of zero means keep everything.
 func (s Store) Messages(resource string, maxAge time.Duration) (live []Message, dropped int, err error) {
+	live, dropped, evicted, err := s.MessagesEvicted(resource, maxAge)
+	return live, dropped + evicted, err
+}
+
+// mayBeMessage is the pre-parse filter, a variable only so that a test can lift
+// it and measure what it saves in the same binary.
+var mayBeMessage = hasTextString
+
+// MessagesEvicted is Messages that keeps apart the two reasons a message is not
+// returned. dropped is what the caller's window or the parser refused (a longer
+// --max-age shows the first kind); evicted is how many OLDER lines were never
+// looked at because only the newest maxMessageLines of an inbox are parsed, and
+// no window brings those back -- they leave with `forget`. Folding the two into
+// one count told a reader that a longer window would show a message that nothing
+// but forgetting the newer ones can.
+func (s Store) MessagesEvicted(resource string, maxAge time.Duration) (live []Message, dropped, evicted int, err error) {
 	// Bounded as a whole and opened non-blocking (readAtMost): the inbox is a
 	// file every session may append to, and a FIFO or a very large one must be a
 	// named refusal, not a hang or an allocation. A file too large is an ERROR,
@@ -198,23 +214,22 @@ func (s Store) Messages(resource string, maxAge time.Duration) (live []Message, 
 	// the newest, which is the reverse of what a holder needs.
 	b, err := readAtMost(s.messagesPath(resource), maxMessagesFile)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, 0, nil // nothing was ever said, which is not a failure
+		return nil, 0, 0, nil // nothing was ever said, which is not a failure
 	}
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 
 	now := s.now()
-	// Only the newest maxMessageLines lines are parsed; older ones are counted as
-	// dropped, so the reader is told and nothing is lost in silence.
-	lines, older := tailLines(b, maxMessageLines)
-	dropped += older
+	// Only the newest maxMessageLines lines are parsed; the older ones are
+	// counted as evicted, so the reader is told and nothing is lost in silence.
+	lines, evicted := tailLines(b, maxMessageLines)
 	for _, line := range lines {
 		// ⛔ A line without a "text" key is no message (Tell refuses an empty one)
 		// and is counted dropped WITHOUT being parsed: parsing allocates about 400
 		// bytes a line, so 1 MiB of `{}` lines cost 201,240,800 bytes and 699,192
 		// allocations on every claim by every session.
-		if !hasTextString(line) {
+		if !mayBeMessage(line) {
 			dropped++
 			continue
 		}
@@ -234,7 +249,7 @@ func (s Store) Messages(resource string, maxAge time.Duration) (live []Message, 
 		live = append(live, m)
 	}
 	sort.Slice(live, func(i, j int) bool { return live[i].At.Before(live[j].At) })
-	return live, dropped, nil
+	return live, dropped, evicted, nil
 }
 
 // Forget removes every message about a resource, which is what a holder does

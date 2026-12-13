@@ -542,38 +542,41 @@ func dropRows(index, name string) (string, bool) {
 // ⚠ The cache is the CALLER's, not a package variable: one mem-verify run is
 // one snapshot of the index, but two runs in one process (the tests) must not
 // share an answer taken before the index was rewritten.
-func reachedVia(r record, cache map[string]map[string]bool) bool {
+func reachedVia(r record, cache map[string]map[string]bool) (bool, error) {
 	got, ok := cache[r.Index]
 	if !ok {
 		dir := filepath.Dir(r.Index)
 		all, err := memoriesIn(dir)
 		if err != nil {
 			// ⛔ A WALK THAT COULD NOT READ MUST NOT REPORT "NOT REACHED". That
-			// answer is indistinguishable from a real loss and would have every
-			// row re-inserted at once. Caching the empty result would repeat it
-			// for every record, so this deliberately does not cache.
-			return false
+			// answer is indistinguishable from a real loss, and mem-verify
+			// --repair answered it by rewriting the index (measured: 95 -> 134
+			// bytes from one unreadable link source). It is an ERROR, which the
+			// caller must refuse on, and it is not cached.
+			return false, err
 		}
 		var werr error
 		if got, werr = reachableFrom(r.Index, dir, all); werr != nil {
-			return false // unread, so not cached and not an answer, as above
+			return false, werr // unread: not cached, and not an answer
 		}
 		cache[r.Index] = got
 	}
-	return got[r.Name+".md"]
+	return got[r.Name+".md"], nil
 }
 
 // lineReached reports whether the record's own line links a memory that the
-// walk from the index reaches.
-func lineReached(r record, cache map[string]map[string]bool) bool {
-	reachedVia(r, cache) // fills the cache for this index
+// walk from the index reaches. An error means the walk could not read.
+func lineReached(r record, cache map[string]map[string]bool) (bool, error) {
+	if _, err := reachedVia(r, cache); err != nil { // fills the cache for this index
+		return false, err
+	}
 	got := cache[r.Index]
 	for _, m := range linkRE.FindAllStringSubmatch(r.Line, -1) {
 		if m[1] != "" && got[m[1]] {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // validMemoryName is the rule for a memory's name, in mem-add and again when a
@@ -640,8 +643,13 @@ func memVerify(args []string) error {
 		// and this used to answer "ok" for it. "ok" now needs the line to be
 		// present AND to link a memory the walk from the index reaches (the one
 		// definition orphans uses). A walk that could not read says nothing
-		// either way, so it falls through to the checks below.
-		if strings.Contains(string(b), r.Line) && lineReached(r, reach) {
+		// either way: it REFUSES, naming what it could not read, because falling
+		// through to the repair below rewrote the index on an unread input.
+		reached, rerr := lineReached(r, reach)
+		if rerr != nil {
+			return fmt.Errorf("mem-verify: cannot tell whether %s is reached, so nothing was changed: %w", lease.Display(r.Name), rerr)
+		}
+		if strings.Contains(string(b), r.Line) && reached {
 			fmt.Printf("ok       %s\n", r.Name)
 			continue
 		}
@@ -714,7 +722,9 @@ func memVerify(args []string) error {
 		// one-hop test put every folded row straight back, so the index could
 		// never shrink. The command meant to protect the index was holding it
 		// above its own read limit.
-		if reachedVia(r, reach) {
+		// The walk was taken (or refused, above) for this index already, so this
+		// reads its cache and cannot meet an unread input.
+		if reach[r.Index][r.Name+".md"] {
 			fmt.Printf("hubbed   %s\n", r.Name)
 			hubbed++
 			continue
@@ -1072,7 +1082,7 @@ const (
 // writeMessages is showMessages with its streams, so a test can count what is
 // printed. The newest messages are the ones shown; the count of the rest is said.
 func writeMessages(out, errOut io.Writer, s lease.Store, resource string) {
-	live, dropped, err := s.Messages(resource, messageWindow)
+	live, dropped, evicted, err := s.MessagesEvicted(resource, messageWindow)
 	if err != nil {
 		// Not fatal: a claim that succeeded has succeeded, and saying nothing
 		// about an unreadable inbox is the only outcome worse than saying this.
@@ -1092,11 +1102,15 @@ func writeMessages(out, errOut io.Writer, s lease.Store, resource string) {
 		fmt.Fprintf(out, "         ← %s, %s: %s\n", short(m.From), m.At.Format("15:04:05"), clip(oneLine(m.Text), maxShownText))
 	}
 	if hidden > 0 {
-		fmt.Fprintf(out, "         (%d more message(s) not shown; agentsync messages %s for all)\n", hidden, resource)
+		fmt.Fprintf(out, "         (%d more message(s) not shown; agentsync messages %s for all)\n", hidden, lease.Display(resource))
 	}
 	if dropped > 0 {
 		fmt.Fprintf(out, "         (%d older or unreadable message(s) not shown; agentsync messages %s --max-age 0 for all)\n",
-			dropped, resource)
+			dropped, lease.Display(resource))
+	}
+	if evicted > 0 {
+		fmt.Fprintf(out, "         (%d older message line(s) were not read at all: only the newest are; no --max-age brings them back, agentsync forget %s clears the inbox)\n",
+			evicted, lease.Display(resource))
 	}
 	if len(live) > 0 {
 		fmt.Fprintf(out, "         (agentsync forget %s once you have acted on them)\n", resource)
@@ -1237,11 +1251,25 @@ func claims(args []string) error {
 	for _, u := range unread {
 		fmt.Printf("UNREAD   %s\n", lease.Display(u.Error()))
 	}
-	lines := store().Lines()
+	// ⛔ A queue file that could not be read is a line that may exist: the count
+	// reaches the reader on a line of its own and the exit status is non-zero, so a
+	// short list never looks complete. The listing error is not read here: it is the
+	// error of the very ReadDir Inventory made above and returned if it failed.
+	lines, qunread, _ := store().ReadLines()
+	done := func() error {
+		if qunread == 0 {
+			return nil
+		}
+		fmt.Printf("UNREAD   %d queue file(s) could not be read; the lines listed may be incomplete\n", qunread)
+		return exitError(1)
+	}
 	if len(ls) == 0 && len(lines) == 0 {
 		if len(unread) > 0 {
 			fmt.Printf("no readable lease; %d lease file(s) could not be read, so nothing can be said to be free\n", len(unread))
-			return nil
+			return done()
+		}
+		if qunread > 0 {
+			return done()
 		}
 		fmt.Println("no resource is claimed")
 		return nil
@@ -1300,10 +1328,10 @@ func claims(args []string) error {
 	if hidden > 0 {
 		fmt.Printf("\n%d expired lease(s) not shown; --all to see them.\n", hidden)
 	}
-	if len(shown) == 0 && len(free) == 0 && len(unread) == 0 {
+	if len(shown) == 0 && len(free) == 0 && len(unread) == 0 && qunread == 0 {
 		fmt.Println("nothing is held right now.")
 	}
-	return nil
+	return done()
 }
 
 // defaultRenewalWarn is K: the number of renewals past a waiting queue after

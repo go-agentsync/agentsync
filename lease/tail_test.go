@@ -112,6 +112,43 @@ func TestMessagesCountsLinesPastTheCapAsDropped(t *testing.T) {
 	}
 }
 
+// The two reasons a message is not returned are reported apart: a longer window
+// brings back the dropped, nothing brings back the evicted.
+func TestMessagesEvictedSeparatesTheEvictedFromTheDropped(t *testing.T) {
+	s := store(t, time.Unix(1000, 0))
+	for i := 0; i < maxMessageLines+10; i++ {
+		if _, err := s.Tell("o/r", "a", "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := os.OpenFile(s.messagesPath("o/r"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, werr := f.WriteString("{}\n")
+	f.Close()
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	live, dropped, evicted, err := s.MessagesEvicted("o/r", 0)
+	// 1024 lines are read: the {} and the newest 1023 messages; 11 are evicted.
+	if err != nil || len(live) != maxMessageLines-1 || dropped != 1 || evicted != 11 {
+		t.Fatalf("live %d dropped %d evicted %d err %v", len(live), dropped, evicted, err)
+	}
+	if _, d, err := s.Messages("o/r", 0); err != nil || d != 12 {
+		t.Errorf("Messages folds both into %d (%v), want 12", d, err)
+	}
+	if _, _, _, err := s.MessagesEvicted("none/there", 0); err != nil {
+		t.Errorf("an inbox never written: %v", err)
+	}
+	if err := os.WriteFile(s.messagesPath("big/one"), make([]byte, maxMessagesFile+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.MessagesEvicted("big/one", 0); err == nil {
+		t.Error("an oversize inbox was read")
+	}
+}
+
 func TestTellRefusalsDoNotPrintTheAbsolutePath(t *testing.T) {
 	root := t.TempDir()
 	blocker := root + "/blocker"

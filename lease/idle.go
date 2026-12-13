@@ -526,7 +526,10 @@ const maxTakesFile = maxTakesRead
 // blocking on it. When it had to cut, the first line is dropped: it begins
 // part way through a record and would parse as nothing (or as the wrong thing).
 func readTail(p string, limit int64) ([]byte, error) {
-	f, err := os.OpenFile(p, os.O_RDONLY|openNonBlock, 0)
+	// ⛔ openNoFollow, as the writers of these files have it (recordTake, the
+	// message log): a reader that follows a link the writer refuses reads
+	// whatever the link names -- another file's bytes -- as this log.
+	f, err := os.OpenFile(p, os.O_RDONLY|openNonBlock|openNoFollow, 0)
 	if err != nil {
 		return nil, err
 	}

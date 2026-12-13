@@ -46,15 +46,15 @@ func TestReachedViaDoesNotCacheAWalkThatCouldNotRead(t *testing.T) {
 	writeMem(t, dir, "MEMORY.md", "# Memory index\n\n- [a](a.md)\n")
 	writeMem(t, dir, "a.md", "# a\n")
 	cache := map[string]map[string]bool{}
-	if !reachedVia(record{Index: index, Name: "a"}, cache) {
-		t.Fatal("a linked memory was not reached")
+	if got, err := reachedVia(record{Index: index, Name: "a"}, cache); !got || err != nil {
+		t.Fatalf("a linked memory was not reached: %v, %v", got, err)
 	}
 	// A fresh cache and a walk that fails (the index is gone).
 	writeMem(t, dir, "MEMORY.md", "# Memory index\n")
 	cache = map[string]map[string]bool{}
 	missing := record{Index: dir + "/nowhere/MEMORY.md", Name: "a"}
-	if reachedVia(missing, cache) {
-		t.Error("an unreadable walk reported a memory as reached")
+	if got, err := reachedVia(missing, cache); got || err == nil {
+		t.Errorf("an unreadable walk answered %v, %v; want an error", got, err)
 	}
 	if len(cache) != 0 {
 		t.Errorf("an unreadable walk was cached: %v", cache)

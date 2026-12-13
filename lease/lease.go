@@ -595,6 +595,35 @@ func overlaps(a, b string) bool {
 // its worktree on purpose). It is caught at PUBLISH time instead: the gate asks
 // with the qualified key, which covers matches.
 
+// fileMayConcern reports whether a store file this package declined to read
+// could be about key. The file's name is all that is known of it, and the name
+// is lossy (slash, dash and underscore are one, and a long one is cut), so the
+// answer is a SUPERSET of the lease rules: the name, with its separators made
+// one, is the key's name, or a prefix or suffix of it (or the other way round)
+// at a separator -- an enclosing organisation, a bare repository name, a dashed
+// one. An empty key concerns every file.
+//
+// ⛔ This is what scopes a refusal to the resource whose file could not be read.
+// One unreadable file used to refuse every claim and, through Covering, every
+// publish on the machine, which is a denial of service by one stray file; a name
+// that cannot be the resource's does not refuse it. A name that MAY be is still a
+// refusal, because unread is not absent.
+func (s Store) fileMayConcern(file, key string) bool {
+	if key == "" {
+		return true
+	}
+	theirs := strings.TrimSuffix(file, filepath.Ext(file))
+	mine := strings.TrimSuffix(filepath.Base(s.path(key)), ".lease")
+	if len(theirs) >= 120 || len(mine) >= 120 {
+		return true // cut at 120 bytes: nothing about the end of the name is known
+	}
+	canon := func(n string) string { return strings.ToLower(strings.ReplaceAll(n, "_", "-")) }
+	a, b := canon(theirs), canon(mine)
+	return a == b ||
+		strings.HasPrefix(b, a+"-") || strings.HasSuffix(b, "-"+a) ||
+		strings.HasPrefix(a, b+"-") || strings.HasSuffix(a, "-"+b)
+}
+
 // path maps a resource to a file name. The resource is normalised first, so two
 // spellings of one repository are one file. Slashes and anything else awkward
 // become underscores so "owner/repo" is flat, and the original name is kept
@@ -1022,6 +1051,12 @@ func (s Store) Covering(resource string) ([]Lease, error) {
 			// it" over it is a claim about bytes this tool never saw. The caller
 			// decides what to do with that -- the gate refuses rather than wave
 			// everyone through -- but it cannot decide what it is not told.
+			//
+			// Only when its NAME could be about this resource: a file that cannot
+			// be, refused every publish on the machine (fileMayConcern).
+			if !s.fileMayConcern(e.Name(), key) {
+				continue
+			}
 			return nil, fmt.Errorf("lease %s is unreadable: %w", Display(e.Name()), err)
 		}
 		if err != nil {

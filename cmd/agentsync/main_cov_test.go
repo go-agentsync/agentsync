@@ -306,14 +306,14 @@ func TestMemAddTwiceRecordsOnce(t *testing.T) {
 func TestReachedViaDoesNotAnswerForAWalkThatCouldNotRead(t *testing.T) {
 	cache := map[string]map[string]bool{}
 	r := record{Name: "m", Line: "- [m](m.md): d", Index: filepath.Join(t.TempDir(), "gone", "MEMORY.md")}
-	if reachedVia(r, cache) {
-		t.Error("an unreadable directory reached a memory")
+	if got, err := reachedVia(r, cache); got || err == nil {
+		t.Errorf("an unreadable directory answered %v, %v; want an error", got, err)
 	}
 	if len(cache) != 0 {
 		t.Error("the failure was cached, so every later record would repeat it")
 	}
-	if lineReached(r, cache) {
-		t.Error("lineReached answered yes for a walk that could not read")
+	if got, err := lineReached(r, cache); got || err == nil {
+		t.Errorf("lineReached answered %v, %v for a walk that could not read; want an error", got, err)
 	}
 }
 

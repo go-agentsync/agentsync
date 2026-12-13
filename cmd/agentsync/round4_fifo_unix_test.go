@@ -121,8 +121,8 @@ func TestReachedViaDoesNotCacheAWalkThatFailedAfterListing(t *testing.T) {
 		t.Skipf("no FIFOs here: %v", err)
 	}
 	cache := map[string]map[string]bool{}
-	if reachedVia(record{Index: index, Name: "a"}, cache) {
-		t.Error("an unreadable index reported a memory as reached")
+	if got, err := reachedVia(record{Index: index, Name: "a"}, cache); got || err == nil {
+		t.Errorf("an unreadable index answered %v, %v; want an error", got, err)
 	}
 	if len(cache) != 0 {
 		t.Errorf("a failed walk was cached: %v", cache)
@@ -184,6 +184,50 @@ func TestMemVerifyReturnsTheReadErrorOfTheIndexARecordNames(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("mem-verify never returned on a FIFO index")
+	}
+}
+
+// ⛔ A refusal folded into a boolean destroyed the index: reachedVia answered
+// "not reached" for a walk that could not read, and --repair (the default)
+// rewrote MEMORY.md. The assertion is on the BYTES, with the readable control in
+// the same test; the unreadable run must also name what it could not read.
+func TestMemVerifyDoesNotRewriteTheIndexWhenAWalkCannotRead(t *testing.T) {
+	const body = "# Memory index\n\n- [hub](hub.md)\n"
+	run := func(t *testing.T, unreadable bool) (string, error) {
+		dir, index := memEnv(t)
+		writeMem(t, dir, "MEMORY.md", body)
+		hub := "# Hub\n\n- [m](m.md)\n"
+		if unreadable {
+			hub += "- [x](x.md)\n"
+			if err := syscall.Mkfifo(filepath.Join(dir, "x.md"), 0o600); err != nil {
+				t.Skipf("no FIFOs here: %v", err)
+			}
+		}
+		writeMem(t, dir, "hub.md", hub)
+		writeMem(t, dir, "m.md", "# m\n")
+		if err := saveRecords([]record{{Name: "m", Line: "- [m](m.md): d", Index: index, Added: time.Now()}}); err != nil {
+			t.Fatal(err)
+		}
+		errc := make(chan error, 1)
+		go func() { errc <- memVerify(nil) }()
+		var err error
+		select {
+		case err = <-errc:
+		case <-time.After(10 * time.Second):
+			t.Fatal("mem-verify never returned on a FIFO memory")
+		}
+		return indexText(t, index), err
+	}
+	got, err := run(t, false)
+	if err != nil || got != body {
+		t.Fatalf("control: the readable walk changed the index or failed: %v\n%q", err, got)
+	}
+	got, err = run(t, true)
+	if got != body {
+		t.Errorf("an unreadable link source rewrote the index (%d bytes, was %d):\n%q", len(got), len(body), got)
+	}
+	if err == nil || !strings.Contains(err.Error(), "x.md") {
+		t.Errorf("mem-verify did not refuse by naming the unreadable memory: %v", err)
 	}
 }
 

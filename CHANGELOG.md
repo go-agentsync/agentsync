@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- ⛔ **Round 5 of the review of #70.**
+  - `mem-verify` no longer rewrites the index when the walk that decides
+    reachability cannot read one of the memories: `reachedVia` returns an error
+    and `mem-verify` refuses, naming it, instead of reading "not reached" and
+    re-inserting rows (measured: one unreadable link source took `MEMORY.md`
+    from 95 to 134 bytes).
+  - `claims` reports the count of queue files `ReadLines` could not read, on a
+    line of its own, and exits 1 (it used to call `Lines()`, which discards the
+    count, so a short list looked complete). This corrects the v0.19.0 note
+    below: `Lines()` still drops the count, and `claims` no longer uses it.
+  - The README no longer says wasip1 lacks `O_NOFOLLOW`; windows, js/wasm and
+    plan9 do.
+  - One unreadable `*.queue` or `*.lease` no longer refuses every resource, and
+    so no longer makes the publish gate refuse every publish on the machine: a
+    file's refusal now applies only to the resources its name may be about (the
+    name is lossy, so the test is conservative: equal, or a prefix or suffix at
+    a `-` boundary, or a name too long to tell).
+  - `Takes` opens `takes.log` with `O_NOFOLLOW` like its writers do.
+  - `Messages` still returns one count; the new `MessagesEvicted` returns the
+    lines never read (older than the newest 1024) apart from the ones dropped.
+    `claims` and `messages` print the evicted count, and say that no `--max-age`
+    brings them back.
+  - The hook payload read by `gate` and `gate --post` is bounded at 16 MiB; a
+    longer one is "could not read" (allowed, as before).
+  - `tell` prints the resource name through `lease.Display`.
+  - The allocation tests for the line cap and the text filter compare against
+    the guard lifted, in the same binary, instead of a bare `> 100`.
+
 - ⛔ **Round 4 of the review of #70.**
   - `mem-fold` and `orphans` read and write the index through
     `lease.ReadIndexFile` / `WriteIndexFile`: a FIFO at `MEMORY.md` is refused

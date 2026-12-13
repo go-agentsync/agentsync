@@ -44,8 +44,24 @@ func TestMessagesCountsALineWhoseTextIsNotAStringWithoutParsingIt(t *testing.T) 
 	if err != nil || len(live) != 0 || dropped != n {
 		t.Fatalf("%d live, %d dropped of %d lines, %v", len(live), dropped, n, err)
 	}
-	if allocs := testing.AllocsPerRun(3, func() { s.Messages("o/r", 0) }); allocs > 100 {
-		t.Errorf("%d lines of {\"text\":1} cost %.0f allocations", n, allocs)
+	filterSavesAllocations(t, s, n)
+}
+
+// filterSavesAllocations measures the pre-parse filter against itself lifted, in
+// this binary, with the line cap lifted in BOTH runs so that the cap cannot be
+// what keeps the guarded number low. A factor, never a bare absolute count.
+func filterSavesAllocations(t *testing.T, s Store, lines int) {
+	t.Helper()
+	savedCap, savedFilter := maxMessageLines, mayBeMessage
+	maxMessageLines = 1 << 30
+	defer func() { maxMessageLines, mayBeMessage = savedCap, savedFilter }()
+	run := func() { s.Messages("o/r", 0) }
+	guarded := testing.AllocsPerRun(2, run)
+	mayBeMessage = func([]byte) bool { return true }
+	ablated := testing.AllocsPerRun(2, run)
+	t.Logf("%d lines: allocations a read: filter %.0f, filter lifted %.0f", lines, guarded, ablated)
+	if guarded*20 > ablated {
+		t.Errorf("the filter does not spare the parse: %.0f allocations with it, %.0f without", guarded, ablated)
 	}
 }
 

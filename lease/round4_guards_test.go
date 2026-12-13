@@ -81,13 +81,13 @@ func TestOtherQueuesOfAnUnlistableStoreIsAnError(t *testing.T) {
 	if _, err := os.ReadDir(s.Dir); err == nil {
 		t.Skip("this file system lists a mode-0 directory")
 	}
-	qs, err := s.otherQueues("")
+	qs, err := s.otherQueues("", "")
 	if err == nil || !errors.Is(err, ErrUnread) {
 		t.Fatalf("got %v, %v: an unlistable store must be ErrUnread", qs, err)
 	}
 	// And a store that is not there is no queues, not an error.
 	gone := Store{Dir: filepath.Join(t.TempDir(), "absent"), Now: s.Now}
-	if _, err := gone.otherQueues(""); err != nil {
+	if _, err := gone.otherQueues("", ""); err != nil {
 		t.Errorf("a missing store is no queues, got %v", err)
 	}
 }

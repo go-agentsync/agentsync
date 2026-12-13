@@ -167,6 +167,37 @@ func TestASymlinkWhereTheInboxOrTheTakeLogGoesIsNotWrittenThrough(t *testing.T) 
 	unchanged("recordTake")
 }
 
+// The reader agrees with the writers on a link: Takes used to follow the one
+// recordTake refuses to write through, and read whatever file it named as the
+// take log. The control is the same bytes in a regular file, which are read.
+func TestTakesDoesNotFollowALinkTheWriterRefuses(t *testing.T) {
+	if openNoFollow == 0 {
+		t.Skip("this port has no O_NOFOLLOW")
+	}
+	at := time.Unix(1000, 0)
+	line := `{"resource":"o/r","from":"a","by":"b"}` + "\n"
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	control := store(t, at)
+	if err := os.WriteFile(control.takesPath(), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ts, err := control.Takes(); err != nil || len(ts) != 1 {
+		t.Fatalf("the control (a regular take log) was not read: %v, %v", ts, err)
+	}
+
+	s := store(t, at)
+	if err := os.Symlink(outside, s.takesPath()); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	if ts, err := s.Takes(); err == nil {
+		t.Errorf("Takes read %d record(s) through a link", len(ts))
+	}
+}
+
 func TestALockFileThatThisToolDidNotMakeIsNamedNotWaitedOnNorFollowed(t *testing.T) {
 	at := time.Unix(1000, 0)
 
@@ -351,10 +382,7 @@ func TestMessagesCountsLinesThatAreNoMessageWithoutParsingThem(t *testing.T) {
 	if err != nil || len(live) != 0 || dropped != n {
 		t.Fatalf("%d live, %d dropped of %d lines, %v", len(live), dropped, n, err)
 	}
-	allocs := testing.AllocsPerRun(3, func() { s.Messages("o/r", 0) })
-	if allocs > 100 {
-		t.Errorf("%d lines of {} cost %.0f allocations", n, allocs)
-	}
+	filterSavesAllocations(t, s, n)
 	// A real message among them is still found, and one with the key but not JSON
 	// is still counted.
 	if _, err := s.Tell("o/r", "alice", "hi "+strconv.Itoa(n)); err != nil {
