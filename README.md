@@ -494,12 +494,36 @@ proves nothing about a file that was never written through this tool:
 - **Every shared file has a reader bound and the same writer bound.**
   `lease.MaxMessageText` is 8 KiB: `tell` refuses more, and `lease.DisplayText`
   prints any accepted message whole, even when every byte escapes to six (a test
-  names it); its ceiling is six bytes per accepted byte. An inbox is at most
-  1 MiB, a queue 64 KiB, and `takes.log` 1 MiB: `messages` and the take log are
-  read whole, and a take that would pass the bound is not written. `tell -f
-  <file>` opens without blocking, refuses anything that is not a regular file
-  by name (a FIFO no longer hangs the command), and refuses a file over 16 KiB
-  before reading it.
+  names it); its ceiling is six bytes per accepted byte.
+  - **Inbox.** At most 1 MiB, held under the inbox's own lock: the room check
+    and the append are one step, so concurrent `tell`s cannot overshoot (a test
+    runs 32 at once against room for 4). An ordinary `tell` stops 16 KiB short
+    of 1 MiB; that reserve is for the one message nobody may be refused, the
+    notice to a holder whose lease was taken over. If even the reserve is full
+    the take is still recorded, and its `takes.log` line carries an
+    `unnotified` field saying why the holder was not told.
+  - **`takes.log`.** At most 1 MiB, equal to what `takes` reads. A record that
+    would pass it moves the full log to `takes.log.1` (replacing the previous
+    one) and starts a new log: nothing is dropped, and `takes` shows only the
+    current log.
+  - **Queue.** At most 64 KiB. A queue file past that (an older version wrote
+    it without a bound) is refused by name, by `wait` and `leave` alike, and
+    left as it is: inspect it and remove it by hand. A torn queue is still read
+    as empty.
+  - **Session record file** (`sessions/<owner>.json`, used by `mem-add` and
+    `mem-verify`). At most 1 MiB for both reader and writer, read without
+    blocking, and replaced atomically through a temporary of an unpredictable
+    name: a FIFO is refused by name, and a link planted at `<owner>.json.tmp`
+    is not written through.
+  - **Lock files.** `<name>.lock` and `<name>.lock.flock` must be regular files
+    this tool made. A directory or a link at either name is a named error
+    ("remove it by hand"), not a wait; the sidecar is opened with `O_NOFOLLOW`
+    where the platform has it (darwin, linux and the BSDs), so a dangling link
+    cannot make the tool create its target outside the store. The inbox and
+    `takes.log` are opened the same way.
+  - **`tell -f <file>`** opens without blocking, refuses anything that is not a
+    regular file by name (a FIFO no longer hangs the command), and reads at
+    most 16 KiB plus one byte of any file, refusing it when there was more.
 - **An unreadable answer is never an empty one.** `Store.Inventory` returns
   the leases it read *and* the files it could not; `claims` prints `UNREAD
   <file>` for each and says "no readable lease holds it (N unread)" instead of

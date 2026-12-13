@@ -253,7 +253,9 @@ func recordPath() string {
 }
 
 func loadRecords() ([]record, error) {
-	b, err := os.ReadFile(recordPath())
+	// Bounded, non-blocking, refused by name: a FIFO at this path hung mem-verify
+	// and mem-add until killed, and a 64 MiB record cost 67 MB to read.
+	b, err := lease.ReadRecordFile(recordPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -272,11 +274,10 @@ func saveRecords(rs []record) error {
 	if err != nil {
 		return err
 	}
-	tmp := recordPath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, recordPath())
+	// Not recordPath()+".tmp": a symlink planted at that name sent the write to
+	// a file outside the store. WriteRecordFile stages under a name nobody can
+	// predict and refuses a record the reader would refuse.
+	return lease.WriteRecordFile(recordPath(), b)
 }
 
 // insert puts line into the index, once. It returns false when the line is

@@ -134,13 +134,13 @@ func TestRecordsFailOutLoud(t *testing.T) {
 			t.Error("a year json cannot hold was saved")
 		}
 	})
-	t.Run("a temporary file that cannot be written", func(t *testing.T) {
+	t.Run("a record file that cannot be replaced", func(t *testing.T) {
 		sandbox(t, "me-1")
-		if err := os.MkdirAll(recordPath()+".tmp", 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(recordPath(), "x"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := saveRecords([]record{{Name: "x"}}); err == nil {
-			t.Error("wrote through a directory")
+			t.Error("replaced a non-empty directory")
 		}
 	})
 }
@@ -499,8 +499,15 @@ func TestMemVerifyDanglingRowEdgesInTheLockedRewrite(t *testing.T) {
 		if err := saveRecords(rs); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(recordPath()+".tmp", 0o755); err != nil {
+		// A directory the records can be read from but no file can be made in.
+		dir := filepath.Dir(recordPath())
+		if err := os.Chmod(dir, 0o500); err != nil {
 			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		if f, err := os.CreateTemp(dir, "probe"); err == nil {
+			f.Close()
+			t.Skip("this user can write to a read-only directory")
 		}
 		var err error
 		quiet(t, func() { _ = capture(t, func() { err = memVerify(nil) }) })

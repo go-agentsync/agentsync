@@ -2,6 +2,7 @@ package lease
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -205,14 +206,45 @@ func TestAnOversizeOrDirectoryQueueIsRefusedWithoutBeingRead(t *testing.T) {
 	}
 	// Whatever limit the caller asked for, including none.
 	for _, limit := range []int64{0, -1, maxQueueFile, 1 << 40} {
-		if _, err := s.readQueueStrict(qp, limit); !errors.Is(err, errCorruptQueue) {
+		if _, err := s.readQueueStrict(qp, limit); !errors.Is(err, ErrOversize) || errors.Is(err, errCorruptQueue) {
 			t.Errorf("limit %d: an oversize queue was read: %v", limit, err)
 		}
 	}
-	// And the lenient reader the claim path uses counts it as no line, without
-	// having read it.
-	if ws, err := s.readQueue(qp); err != nil || len(ws) != 0 {
+	// And the lenient reader the claim path uses does NOT count it as no line:
+	// "oversize" is not "torn" (see TestAnOversizeQueueThatParsesIsNeverReplaced).
+	if ws, err := s.readQueue(qp); !errors.Is(err, ErrOversize) || len(ws) != 0 {
 		t.Errorf("readQueue = %v, %v", ws, err)
+	}
+}
+
+// A queue written by the unbounded writer of the versions before this one can be
+// valid JSON and larger than maxQueueFile. Counting it empty made the next Wait
+// position 0 and then replace the file with ONE waiter: a line destroyed without
+// a word. The effect is asserted on the disk, not in the error: the bytes must be
+// there after, and the waiter must not have been added.
+func TestAnOversizeQueueThatParsesIsNeverReplaced(t *testing.T) {
+	s := store(t, time.Unix(1000, 0))
+	qp := s.queuePath("o/r")
+	var ws []Waiter
+	for i := 0; i < 601; i++ {
+		ws = append(ws, Waiter{Resource: "o/r", Owner: "w" + strconv.Itoa(i), Since: time.Unix(1000, 0), Until: time.Unix(5000, 0)})
+	}
+	body, err := json.MarshalIndent(ws, "", "  ")
+	if err != nil || int64(len(body)) <= maxQueueFile {
+		t.Fatalf("setup: %d bytes, %v", len(body), err)
+	}
+	if err := os.WriteFile(qp, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Wait("o/r", "newcomer", time.Unix(5000, 0)); !errors.Is(err, ErrOversize) {
+		t.Errorf("Wait over an oversize queue: %v, want ErrOversize", err)
+	}
+	if err := s.Leave("o/r", "w0"); !errors.Is(err, ErrOversize) {
+		t.Errorf("Leave over an oversize queue: %v, want ErrOversize", err)
+	}
+	after, err := os.ReadFile(qp)
+	if err != nil || !bytes.Equal(after, body) {
+		t.Errorf("the queue was changed: %d bytes before, %d after, %v", len(body), len(after), err)
 	}
 }
 
@@ -343,14 +375,22 @@ func TestATakeAtTheBoundIsReadBack(t *testing.T) {
 		t.Errorf("a take at the bound did not come back: %v, %v", ts, err)
 	}
 
-	// One byte short of room: refused, and the bytes on the disk say so.
+	// One byte short of room: the full log is moved aside whole (takes.log.1) and
+	// the record goes to a fresh one -- it is neither dropped nor does any file
+	// pass the ceiling. The bytes on the disk say so.
 	s2 := store(t, at)
 	if err := os.WriteFile(s2.takesPath(), bytes.Repeat([]byte("\n"), int(maxTakesFile-rec+1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s2.recordTake(prev, "b", at)
-	if n := fileSize(t, s2.takesPath()); n != maxTakesFile-rec+1 {
-		t.Errorf("takes.log grew from %d to %d past its ceiling", maxTakesFile-rec+1, n)
+	if n := fileSize(t, s2.takesPath()); n != rec {
+		t.Errorf("the record did not land in a fresh log: takes.log is %d bytes, want %d", n, rec)
+	}
+	if n := fileSize(t, s2.takesPath()+".1"); n != maxTakesFile-rec+1 {
+		t.Errorf("the full log was not kept whole beside it: takes.log.1 is %d bytes", n)
+	}
+	if ts, err := s2.Takes(); err != nil || len(ts) != 1 {
+		t.Errorf("the record written after the rotation was not read back: %v, %v", ts, err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,12 +48,23 @@ func (s Store) messagesPath(resource string) string {
 // index lines out of a shared MEMORY.md when several sessions edited it at once,
 // and this file has the same several writers. A single Write of a single line to
 // a file opened O_APPEND is what the filesystem will not interleave, so two
-// sessions telling at the same moment both arrive.
+// sessions telling at the same moment both arrive. (The ROOM check before that
+// write is a read, so it is made under the inbox's lock, in the same step.)
 //
 // A message with no text is refused rather than stored, because an empty note
 // read by a holder is indistinguishable from no note at all and costs them the
 // time to look.
 func (s Store) Tell(resource, from, text string) (Message, error) {
+	return s.tell(resource, from, text, inboxReserve)
+}
+
+// inboxReserve is the room an ordinary message leaves free in an inbox, so the
+// notice that a lease was taken (the one message nobody may be refused) always
+// has somewhere to land: a Tell is refused once the file would pass
+// maxMessagesFile minus this, and recordTake alone may use the rest.
+const inboxReserve = 16 << 10
+
+func (s Store) tell(resource, from, text string, reserve int) (Message, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return Message{}, errors.New("a message with nothing in it is worse than none: the holder reads it and learns nothing")
@@ -86,12 +98,25 @@ func (s Store) Tell(resource, from, text string) (Message, error) {
 	// O_NONBLOCK for the same reason readAtMost has it: a FIFO at this name makes
 	// a plain open for writing wait for a reader that never comes, inside every
 	// session's `tell` and every gate's recordTake.
-	f, err := os.OpenFile(s.messagesPath(resource), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock, 0o600)
+	// ⛔ THE ROOM CHECK AND THE APPEND ARE ONE STEP, so they run under the inbox's
+	// own lock. The append alone needs none (O_APPEND does not interleave two
+	// lines), but "is there room" is a read followed by a write: sixteen tellers
+	// at once each saw room for one more and the inbox reached 1,055,740 bytes
+	// against a bound of 1,048,576 -- past which Messages refuses the WHOLE file,
+	// for every reader, and only `forget` (which deletes the unread) recovers.
+	unlock, err := s.lock(s.messagesPath(resource))
+	if err != nil {
+		return Message{}, err
+	}
+	defer unlock()
+	// O_NOFOLLOW: a symlink at the inbox's name made this append land in
+	// whatever it pointed at, outside the store.
+	f, err := os.OpenFile(s.messagesPath(resource), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock|openNoFollow, 0o600)
 	if err != nil {
 		return Message{}, err
 	}
 	defer f.Close()
-	if err := inboxRoom(f, resource, len(body)); err != nil {
+	if err := inboxRoom(f, resource, len(body), reserve); err != nil {
 		return Message{}, err
 	}
 	if err := appendLine(f, append(body, '\n')); err != nil {
@@ -104,8 +129,9 @@ func (s Store) Tell(resource, from, text string) (Message, error) {
 }
 
 // inboxRoom says whether n more bytes (and a newline) may be appended to the
-// open inbox f: it must be a regular file and stay within maxMessagesFile.
-func inboxRoom(f *os.File, resource string, n int) error {
+// open inbox f: it must be a regular file and stay within maxMessagesFile less
+// reserve. The caller holds the inbox's lock, or the answer is stale on arrival.
+func inboxRoom(f *os.File, resource string, n, reserve int) error {
 	info, err := statOpen(f)
 	if err != nil {
 		return err
@@ -113,8 +139,8 @@ func inboxRoom(f *os.File, resource string, n int) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("lease: the inbox for %s is %s, not a regular file", Display(resource), info.Mode().Type())
 	}
-	if info.Size()+int64(n)+1 > maxMessagesFile {
-		return fmt.Errorf("the inbox for %s holds %d bytes of the %d every reader accepts: the holder has not cleared it (agentsync forget %s)", Display(resource), info.Size(), maxMessagesFile, Display(resource))
+	if limit := int64(maxMessagesFile - reserve); info.Size()+int64(n)+1 > limit {
+		return fmt.Errorf("the inbox for %s holds %d bytes of the %d it may reach: the holder has not cleared it (agentsync forget %s)", Display(resource), info.Size(), limit, Display(resource))
 	}
 	return nil
 }
@@ -126,6 +152,10 @@ const maxMessagesFile = 1 << 20
 // appendLine is the one Write of a message; a variable so a test can make it
 // fail, which a real file cannot be made to do portably.
 var appendLine = func(f *os.File, b []byte) error { _, err := f.Write(b); return err }
+
+// textKey is what every line Tell writes contains (Message's Text field, which
+// json.Marshal always emits).
+var textKey = []byte(`"text"`)
 
 // Messages reads what has been left about a resource, dropping anything older
 // than maxAge and SAYING HOW MANY it dropped.
@@ -155,12 +185,22 @@ func (s Store) Messages(resource string, maxAge time.Duration) (live []Message, 
 
 	now := s.now()
 	for _, raw := range splitLines(b) {
-		line := strings.TrimSpace(string(raw))
-		if line == "" {
+		line := bytes.TrimSpace(raw)
+		if len(line) == 0 {
 			continue
 		}
+		// ⛔ A line without a "text" key is no message (Tell refuses an empty one)
+		// and is counted dropped WITHOUT being parsed: parsing allocates about 400
+		// bytes a line, so 1 MiB of `{}` lines cost 201,240,800 bytes and 699,192
+		// allocations on every claim by every session.
+		if !bytes.Contains(line, textKey) {
+			dropped++
+			continue
+		}
+		// (m is declared here, not above the check: &m escapes to the heap, so a
+		// declaration before it cost one allocation per line anyway.)
 		var m Message
-		if err := json.Unmarshal([]byte(line), &m); err != nil {
+		if err := json.Unmarshal(line, &m); err != nil {
 			// A line that does not parse is counted as dropped rather than
 			// skipped in silence, for the same reason as a stale one.
 			dropped++

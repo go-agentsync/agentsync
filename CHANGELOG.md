@@ -10,17 +10,41 @@
   - `claims` prints `UNREAD <file>` and "no readable lease holds it (N unread)"
     where it used to say "nobody holds it"; `tell` lists the unread files
     instead of saying NOBODY.
-  - `takes.log` was read 1 MiB at a time but written up to 16 MiB: the program
-    wrote 15 MiB it could never read back. The writer's ceiling is now the
-    reader's, to the byte, and a test writes a record that exactly fits and
-    reads it back. `Takes` returns an error naming the file, not an empty list,
-    when the tail it reads holds no line break.
-  - `DisplayText` printed four times `MaxMessageText` bytes and still cut a
-    message `tell` had accepted (8 KiB of control bytes escape to 48 KiB). It
-    now prints every accepted message whole; a test pins it.
+  - `takes.log` had no bound at all: `Takes` read it whole with `os.ReadFile`
+    and `recordTake` appended with no size check. `Takes` now reads only the
+    last 1 MiB, the writer never grows the log past that, and a test writes a
+    record that exactly fits and reads it back. `Takes` returns an error naming
+    the file, not an empty list, when the tail it reads holds no line break.
   - `tell -f <FIFO>` hung inside the command, and `-f <huge file>` was read into
     memory before being refused. It opens without blocking, refuses non-regular
-    files by name, and refuses a file over 16 KiB.
+    files by name, and reads at most 16 KiB plus one byte.
+  - **Inbox.** The room check ran outside any lock: 16 concurrent `tell`s
+    brought an inbox to 1,055,740 bytes against a bound of 1,048,576, past
+    which `messages` refused the whole file. The check and the append are now
+    one step under the inbox's lock. An ordinary `tell` stops 16 KiB short of
+    the bound so the take-over notice, which used to be silenced by a full inbox
+    (`_, _ =`), can still land; when even that is full, the take record carries
+    an `unnotified` field with the reason. The inbox is opened with `O_NOFOLLOW`
+    (it was appended through a symlink), and `messages` no longer parses a line
+    with no `"text"` key (1 MiB of `{}` lines cost 201,240,800 bytes and
+    699,192 allocations on every claim).
+  - **`takes.log`** at its ceiling is moved to `takes.log.1` and a new one is
+    started; the record used to be dropped without a word. It is opened with
+    `O_NOFOLLOW` and `O_NONBLOCK` and written under its own lock.
+  - **Queue.** A queue file past 64 KiB that still parsed (an older version
+    wrote it unbounded) was read as empty by `wait`, which then replaced it with
+    one waiter. It is now refused by name, and left untouched.
+  - **Session record file** (`sessions/<owner>.json`): read with a 1 MiB bound
+    and without blocking on a FIFO, written through a temporary of an
+    unpredictable name and renamed, so a link planted at `<owner>.json.tmp`
+    overwrote nothing. A 64 MiB record used to cost 67,122,656 bytes.
+  - **Lock files.** A directory at `.lock.flock`, a non-empty directory at
+    `.lock`, or a dangling link at either was a bare error, a wait of the whole
+    lock timeout reported as "lock held", or a file created outside the store.
+    Each is now a named error, and the sidecar is opened with `O_NOFOLLOW`.
+  - Not covered: the other `os.ReadFile` and `os.WriteFile` calls in `fold`,
+    `orphans` and `mem-add`, which act on index files the user names with
+    `--index`.
 
 ## v0.21.0 - 2026-12-13
 

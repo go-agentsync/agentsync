@@ -889,8 +889,10 @@ var statOpen = (*os.File).Stat
 
 // ReadMessageFile reads the text of a message from the file at p for `tell -f`:
 // opened without blocking, refused by name when it is not a regular file, and
-// refused past MaxMessageText plus the room a trailing newline and surrounding
-// blanks may take -- before it is held in memory.
+// refused when it holds more than twice MaxMessageText (the room a trailing
+// newline and surrounding blanks may take). At most that plus ONE byte is ever
+// read, however large the file is: the extra byte is how "too large" is told
+// from "exactly full".
 func ReadMessageFile(p string) ([]byte, error) {
 	return readAtMost(p, 2*MaxMessageText)
 }

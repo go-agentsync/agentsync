@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -51,11 +52,19 @@ func TestInboxRoomRefusesWhatIsNotARegularFileOrIsFull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := inboxRoom(f, "o/r", 10); err != nil {
+	if err := inboxRoom(f, "o/r", 10, 0); err != nil {
 		t.Errorf("a roomy inbox was refused: %v", err)
 	}
+	// The reserve is room an ordinary message may not use: 1 byte on disk, so an
+	// 10-byte line fits unless nearly the whole bound is held back.
+	if err := inboxRoom(f, "o/r", 10, maxMessagesFile-5); err == nil {
+		t.Error("a reserve that leaves no room was ignored")
+	}
+	if err := inboxRoom(f, "o/r", 10, maxMessagesFile-12); err != nil {
+		t.Errorf("a line that exactly fits beside the reserve was refused: %v", err)
+	}
 	f.Close()
-	if err := inboxRoom(f, "o/r", 10); err == nil {
+	if err := inboxRoom(f, "o/r", 10, 0); err == nil {
 		t.Error("an inbox that could not be statted was accepted")
 	}
 	dev, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
@@ -63,8 +72,27 @@ func TestInboxRoomRefusesWhatIsNotARegularFileOrIsFull(t *testing.T) {
 		t.Skip(err)
 	}
 	defer dev.Close()
-	if err := inboxRoom(dev, "o/r", 10); err == nil {
+	if err := inboxRoom(dev, "o/r", 10, 0); err == nil {
 		t.Error("a device was accepted as an inbox")
+	}
+
+	// "Is full" is measured through Tell on a real inbox, by what is on the disk:
+	// the refused message is absent and the file did not grow by a byte. (A
+	// guard asserted only on a hand-built *os.File passes at the lock and never
+	// reaches the write.)
+	s := store(t, time.Unix(1000, 0))
+	if err := os.WriteFile(s.messagesPath("o/r"), bytes.Repeat([]byte("\n"), maxMessagesFile-inboxReserve-3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := fileSize(t, s.messagesPath("o/r"))
+	if _, err := s.Tell("o/r", "alice", "refused-marker"); err == nil {
+		t.Error("a full inbox took a message")
+	}
+	if after := fileSize(t, s.messagesPath("o/r")); after != before {
+		t.Errorf("a refused message changed the inbox from %d to %d bytes", before, after)
+	}
+	if b, _ := os.ReadFile(s.messagesPath("o/r")); bytes.Contains(b, []byte("refused-marker")) {
+		t.Error("the refused message is on the disk")
 	}
 }
 

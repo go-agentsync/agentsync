@@ -95,7 +95,12 @@ func (s Store) readQueueStrict(qp string, limit int64) ([]Waiter, error) {
 		return nil, nil
 	}
 	if errors.Is(err, ErrOversize) {
-		return nil, fmt.Errorf("%w: over %d bytes", errCorruptQueue, limit)
+		// NOT errCorruptQueue: a torn queue is counted empty so it cannot wedge the
+		// resource, but a file of this size may be a valid line that an older,
+		// unbounded writer produced, and counting it empty hands the next Wait
+		// position 0 and then replaces the file with one waiter -- a line destroyed
+		// without a word on the first run of this version. Refused by name instead.
+		return nil, fmt.Errorf("%w: %s holds more than %d bytes, which no queue written by this version reaches (an older version wrote it?): inspect it, then remove it by hand", ErrOversize, named(qp), limit)
 	}
 	if err != nil {
 		if !errors.Is(err, ErrUnread) {
