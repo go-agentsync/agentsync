@@ -251,7 +251,7 @@
   stands as its own resource, because a name without a slash is a legitimate
   worktree topic here and nothing in it says who the owner is. That half
   landed separately in #57, and #23 is closed.
-## v0.13.1
+## v0.13.1 - 2026-11-23
 
 - ⛔ **v0.13.0 could not be installed, and nothing here could have noticed.**
   The seed `lease/testdata/fuzz/FuzzNormalizePath/nul`, named after the input it
@@ -287,7 +287,7 @@
   published before they were written. Each tag now owns its own entries, checkable
   against `git rev-list -n1 <tag>`.
 
-## v0.13.0
+## v0.13.0 - 2026-11-22
 
 ⛔ **This tag cannot be installed.** `go install
 github.com/go-agentsync/agentsync/cmd/agentsync@v0.13.0` fails with `create zip:
@@ -340,7 +340,7 @@ where it is: a tag is never moved or reused.
   `stdout` by name, so a harness that renames one keeps releasing leases instead
   of holding every one of them forever.
 
-## v0.12.1
+## v0.12.1 - 2026-11-22
 
 - Dependencies taken to the versions that exist: `gitsafe v0.58.1 → v0.59.0`
   (released 2026-11-22 15:01) and the CI lane's `vulngate v0.152.0 → v0.156.0`
@@ -354,7 +354,7 @@ where it is: a tag is never moved or reused.
   measurement of v0.152.0 against v0.156.0, and extending it by analogy to a
   version nobody hashed is the mistake this entry exists to record.
 
-## v0.12.0
+## v0.12.0 - 2026-11-22
 
 - **Every block of `cmd/agentsync` and `lease` is entered by a test, and CI
   refuses a change that leaves one out** (#43). Measured before: 80.1% of the
@@ -406,7 +406,7 @@ where it is: a tag is never moved or reused.
   was doing exactly what the notice said. A test takes the command out of the
   notice and hands it to `tell`, so the two sides cannot drift apart again.
 
-## v0.11.1
+## v0.11.1 - 2026-11-22
 
 - `gate --hook` no longer refuses a command that publishes nothing: `-h`,
   `--help`, a leading `help`, `--version` and `--dry-run` need no claim at all.
@@ -428,7 +428,7 @@ where it is: a tag is never moved or reused.
   call running a program that exits non-zero is a tool call that worked. A
   `ghmerge` refused with a 403 released the lease on a merge that never happened.
 
-## v0.11.0
+## v0.11.0 - 2026-11-22
 
 - A succeeded `ghmerge`/`ghrelease` releases the holder's lease on that repository
   (`agentsync gate --post`, a PostToolUse hook), unless it was claimed with
@@ -442,7 +442,16 @@ where it is: a tag is never moved or reused.
 - Take, renew, touch and release of one lease are serialised by a per-lease lock,
   so a holder renewing cannot lose its lease to a taker reading the old one.
 
-## v0.9.0
+## v0.10.0 - 2026-11-18
+
+- `gate --hook` no longer demands a lease for a tracker write: `ghissue --new`,
+  a comment, `--close` and `--reopen` touch no code of the holder, so they are
+  allowed with or without a claim, and when another session holds one the gate
+  prints a one-line notice naming the holder. Everything else stays refused
+  (`gitpush`, `ghmerge`, `ghrelease`, `ghpr`, `ghrun`, `ghrel`, `ghissue --edit`
+  or `--delete`, any flag it does not know: fail closed). (#32)
+
+## v0.9.0 - 2026-11-14
 
 - `mem-add` refuses (exit 2) an index line that does not link `<memory-name>.md`,
   before writing anything. `<memory-name>` may carry `.md`. (#27)
@@ -451,3 +460,74 @@ where it is: a tag is never moved or reused.
 - `mem-verify` no longer answers `ok` for text that names a memory without
   linking it: reachability is the `orphans` walk. A legacy record whose line has
   no link is reported `MISSING` and not re-inserted. (#27)
+
+## v0.8.0 - 2026-11-12
+
+- **`agentsync gate --hook`, the PreToolUse hook that makes a claim more than
+  advice.** For `gitpush`, `ghmerge`, `ghrelease`, `ghpr`, `ghissue`, `ghrun`
+  and `ghrel` it resolves the target repository and denies the command when
+  another session holds the claim (naming holder and expiry) or when nobody
+  does; it allows when this session holds it, an organisation claim counting,
+  and allows whenever it cannot read its input. `lease.Store.Covering` lists the
+  leases about a repository. (#28)
+- The Go toolchain is raised to 1.27.4, the release carrying the fix for
+  GO-2026-6859. (#29)
+
+## v0.7.0 - 2026-11-07
+
+- `tell` refuses a bare flag where the message goes (`tell o/r -f note.txt`
+  used to store the literal text and exit 0, losing the handover), accepts
+  `tell -f file <resource>` to read the message from a file, and its
+  confirmation echoes one truncated line of what was stored. A message that
+  merely begins with a dash followed by a space is still a message. (#25)
+
+## v0.6.0 - 2026-10-25
+
+- `claim --wait <duration> [--every <interval>]` keeps asking until the
+  holder's lease lapses, saying who holds it once and returning the holder's
+  refusal unchanged at the deadline. It takes one resource, and `--every 0` is
+  refused. (#19)
+- The Go toolchain is raised to 1.27.3, the one the security gate judges. (#20)
+
+## v0.5.3 - 2026-10-18
+
+- CI only: the `vulngate` pin is bumped (#16) and a workflow comment shaped
+  around a tool's limitation is corrected (#15). No change to the program.
+
+## v0.5.2 - 2026-10-18
+
+- CI only: a lane compiles the platform this program actually runs on (#14). No
+  change to the program.
+
+## v0.5.1 - 2026-10-18
+
+- CI only: a vulnerability scan joins the lanes (#13). No change to the program.
+
+## v0.5.0 - 2026-10-17
+
+- `claim` and `messages` read a flag placed after the resource, where their own
+  hint tells the user to put it. (#12)
+
+## v0.4.0 - 2026-10-11
+
+- `tell`, `messages` and `forget`: a refused session can leave a message for the
+  holder of a resource, which the holder reads when it next asks. (#11)
+
+## v0.3.0 - 2026-10-09
+
+- `claims` answers what is taken right now and says what was left out
+  (expired leases are history, shown by `--all`). (#10)
+
+## v0.2.0 - 2026-10-07
+
+- The memory index a command writes to follows the session, not the working
+  directory. (#9)
+
+## v0.1.0 - 2026-10-05
+
+- First tagged release. `claim`, `release` and `claims` lease a resource with a
+  time to live; one key per resource, whatever name it was given, and a lease
+  file is never half written. `mem-add`, `mem-verify`, `orphans` and `mem-fold`
+  keep the memory index from losing or hiding entries.
+- The Go floor is 1.27.1, and CI gained a lane that catches workflow errors
+  nothing else can. (#5, #6, #7, #8)
