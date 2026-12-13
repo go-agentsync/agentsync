@@ -402,6 +402,13 @@ func memAdd(args []string) error {
 	if !validMemoryName(name) {
 		return usageError{fmt.Errorf("%s: %q is not a memory name (the file's name beside the index, without .md)", usage, fs.Arg(0))}
 	}
+	// ⛔ THE WRITER IS BOUNDED BY THE SAME RULE AS THE READER. mem-verify refuses a
+	// record whose index is not this directory's (checkRecord), and mem-add used to
+	// write one anyway with --index, so the next mem-verify refused to read the
+	// store at all. Refuse here, before anything is read or written.
+	if err := checkRecord(record{Name: name, Index: *idx}, memoryIndex()); err != nil {
+		return err
+	}
 	var line string
 	if fs.NArg() == 2 {
 		line = fs.Arg(1)
@@ -626,13 +633,25 @@ func memVerify(args []string) error {
 	goneAt := map[int]bool{}
 	// Every record is checked BEFORE any is acted on, so a bad one cannot be
 	// reached after an earlier one has already written.
+	//
+	// ⛔ A BAD RECORD IS SKIPPED AND REPORTED, NOT FATAL. Returning at the first
+	// one hid every good record behind it and made the self-repairing
+	// saveRecords below unreachable, so one poisoned record wedged the store.
 	index := memoryIndex()
-	for _, r := range rs {
+	refused := map[int]bool{}
+	var refusals []error
+	for i, r := range rs {
 		if err := checkRecord(r, index); err != nil {
-			return err
+			refused[i] = true
+			refusals = append(refusals, err)
+			fmt.Printf("REFUSED  %s (%v)\n", lease.Display(r.Name), err)
 		}
 	}
 	for i, r := range rs {
+		if refused[i] {
+			continue
+		}
+		nm := lease.Display(r.Name)
 		b, err := lease.ReadIndexFile(r.Index)
 		if err != nil {
 			return err
@@ -647,10 +666,10 @@ func memVerify(args []string) error {
 		// through to the repair below rewrote the index on an unread input.
 		reached, rerr := lineReached(r, reach)
 		if rerr != nil {
-			return fmt.Errorf("mem-verify: cannot tell whether %s is reached, so nothing was changed: %w", lease.Display(r.Name), rerr)
+			return fmt.Errorf("mem-verify: cannot tell whether %s is reached, so nothing was changed: %w", nm, rerr)
 		}
 		if strings.Contains(string(b), r.Line) && reached {
-			fmt.Printf("ok       %s\n", r.Name)
+			fmt.Printf("ok       %s\n", nm)
 			continue
 		}
 		// The recorded text is gone, but the entry may simply have been
@@ -677,12 +696,12 @@ func memVerify(args []string) error {
 				}); err != nil {
 					return err
 				}
-				fmt.Printf("gone     %s (dangling index row removed)\n", r.Name)
+				fmt.Printf("gone     %s (dangling index row removed)\n", nm)
 				goneAt[i] = true
 				gone++
 				continue
 			}
-			fmt.Printf("changed  %s\n", r.Name)
+			fmt.Printf("changed  %s\n", nm)
 			rs[i].Line = row
 			changed++
 			continue
@@ -706,7 +725,7 @@ func memVerify(args []string) error {
 		// silently stopped being verified. Asking only once an entry is already
 		// unreachable cannot make that mistake.
 		if _, err := os.Stat(memoryFile(r)); errors.Is(err, os.ErrNotExist) {
-			fmt.Printf("gone     %s (deleted, not put back)\n", r.Name)
+			fmt.Printf("gone     %s (deleted, not put back)\n", nm)
 			goneAt[i] = true
 			gone++
 			continue
@@ -725,19 +744,19 @@ func memVerify(args []string) error {
 		// The walk was taken (or refused, above) for this index already, so this
 		// reads its cache and cannot meet an unread input.
 		if reach[r.Index][r.Name+".md"] {
-			fmt.Printf("hubbed   %s\n", r.Name)
+			fmt.Printf("hubbed   %s\n", nm)
 			hubbed++
 			continue
 		}
 		missing++
 		if !*repair {
-			fmt.Printf("MISSING  %s\n", r.Name)
+			fmt.Printf("MISSING  %s\n", nm)
 			continue
 		}
 		// A record from before mem-add refused linkless lines: re-inserting its
 		// text would repeat the bug, so say what is needed instead.
 		if !strings.Contains(r.Line, "("+r.Name+".md)") {
-			fmt.Printf("MISSING  %s (the recorded line has no link; add one with: agentsync mem-add %s)\n", r.Name, r.Name)
+			fmt.Printf("MISSING  %s (the recorded line has no link; add one with: agentsync mem-add %s)\n", nm, nm)
 			continue
 		}
 		if err := withIndexLease(func() error {
@@ -750,7 +769,7 @@ func memVerify(args []string) error {
 		}); err != nil {
 			return err
 		}
-		fmt.Printf("REPAIRED %s\n", r.Name)
+		fmt.Printf("REPAIRED %s\n", nm)
 	}
 	if gone > 0 {
 		// Forget the records whose memory is gone, so a later run neither
@@ -800,6 +819,10 @@ func memVerify(args []string) error {
 			hubbed, map[bool]string{true: "y is", false: "ies are"}[hubbed == 1])
 		fmt.Println("That is the index being compacted, not a loss: nothing to do, and")
 		fmt.Println("re-adding the rows would undo the only thing that keeps it readable.")
+	}
+	if len(refusals) > 0 {
+		fmt.Printf("\n%d record(s) were refused and not checked; every other record above was.\n", len(refusals))
+		return fmt.Errorf("mem-verify: %d record(s) refused: %w", len(refusals), errors.Join(refusals...))
 	}
 	if missing == 0 && gone == 0 {
 		fmt.Println("\nEvery memory this session registered is still reachable.")

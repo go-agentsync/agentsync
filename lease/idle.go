@@ -478,6 +478,14 @@ func (s Store) appendTake(prev Lease, to string, now time.Time) error {
 // The log rotated aside (takes.log.1) is read first, so a record is not hidden by
 // the rotation that moved it; only the last TWO logs exist.
 func (s Store) Takes() ([]Take, error) {
+	out, _, err := s.TakesEvicted()
+	return out, err
+}
+
+// TakesEvicted is Takes that also says how many OLDER non-blank lines were never
+// parsed because of the line cap (maxTakeLines), as MessagesEvicted does for an
+// inbox: a log read whole in bytes is not read whole in records.
+func (s Store) TakesEvicted() (takes []Take, evicted int, err error) {
 	// Under the log's lock when the store exists (the lock makes a sidecar, so a
 	// missing directory is no takes, not something to create): a rotation between
 	// the two reads moved takes.log to takes.log.1 after .1 had been read, and one
@@ -486,7 +494,7 @@ func (s Store) Takes() ([]Take, error) {
 		unlock, err := s.lock(s.takesPath())
 		defer unlock()
 		if err != nil {
-			return nil, fmt.Errorf("the take log %s cannot be read: %w", named(s.takesPath()), reason(err))
+			return nil, 0, fmt.Errorf("the take log %s cannot be read: %w", named(s.takesPath()), reason(err))
 		}
 	}
 	var out []Take
@@ -496,11 +504,12 @@ func (s Store) Takes() ([]Take, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		// At most maxTakeLines lines of each log are parsed, the newest: `{}`
 		// lines unmarshal fine, so a log of them cost 699,357 allocations a read.
-		lines, _ := tailLines(b, maxTakeLines)
+		lines, older := tailLines(b, maxTakeLines)
+		evicted += older
 		for _, line := range lines {
 			var t Take
 			if json.Unmarshal(line, &t) == nil {
@@ -509,9 +518,10 @@ func (s Store) Takes() ([]Take, error) {
 		}
 	}
 	if len(out) > maxTakeLines {
+		evicted += len(out) - maxTakeLines
 		out = out[len(out)-maxTakeLines:]
 	}
-	return out, nil
+	return out, evicted, nil
 }
 
 // maxTakesRead bounds what Takes reads from takes.log.
@@ -519,7 +529,9 @@ const maxTakesRead = 1 << 20
 
 // maxTakesFile is the size recordTake never lets the log pass. It IS the
 // reader's bound: a bound on the reader is a bound on its writer too, so a log
-// this program wrote is always read whole (TestATakeAtTheBoundIsReadBack).
+// this program wrote is always read whole IN BYTES (TestATakeAtTheBoundIsReadBack).
+// It is not read whole in RECORDS: a megabyte holds more lines than maxTakeLines,
+// and the older ones are counted, not parsed (TakesEvicted says how many).
 const maxTakesFile = maxTakesRead
 
 // readTail reads the last limit bytes of the regular file at p, without ever

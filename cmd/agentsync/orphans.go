@@ -144,7 +144,7 @@ func orphans(args []string) error {
 
 	fmt.Printf("%d memories, %d reachable, %d unreachable\n", len(all), len(reached), len(lost))
 	for _, n := range lost {
-		fmt.Printf("  %s\n", strings.TrimSuffix(n, ".md"))
+		fmt.Printf("  %s\n", lease.Display(strings.TrimSuffix(n, ".md")))
 	}
 	if len(lost) > 0 {
 		// Not an error: this is a report, and a caller scripting it wants the

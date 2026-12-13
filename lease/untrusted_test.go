@@ -330,7 +330,10 @@ func TestALeaseFileThisToolDidNotReadStopsTheClaim(t *testing.T) {
 		{"a valid record padded past the limit", `{"resource":"o/r","owner":"mallory","expires":"2099-01-01T00:00:00Z"}` + strings.Repeat(" ", MaxLeaseFile)},
 	} {
 		s := store(t, time.Unix(1000, 0))
-		p := filepath.Join(s.Dir, "hostile.lease")
+		// Named as an ENCLOSING spelling of the claim: a stray file whose name cannot
+		// be about o/r refuses nothing (TestAnUnreadableStrayLease...), so the name
+		// has to be one that may.
+		p := filepath.Join(s.Dir, "o.lease")
 		if err := os.WriteFile(p, []byte(tc.body), 0o644); err != nil {
 			t.Fatal(err)
 		}

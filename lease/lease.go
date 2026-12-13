@@ -141,7 +141,7 @@ func (l Lease) Expired(now time.Time) bool { return now.After(l.Expires) }
 type Held struct{ By Lease }
 
 func (e *Held) Error() string {
-	return fmt.Sprintf("held by %s until %s", e.By.Owner, e.By.Expires.Format(time.RFC3339))
+	return fmt.Sprintf("held by %s until %s", Display(e.By.Owner), e.By.Expires.Format(time.RFC3339))
 }
 
 // Store is a directory of leases.
@@ -392,7 +392,7 @@ func dashedBare(dashed, bare string) bool {
 // what makes the result still READ as a name; maxBytes is what every caller
 // downstream can budget. They do not fight: a rune UTF-8 encodes in at most
 // four bytes, so 200 runes of any name a person would write always fit inside
-// 800 and only an escaped rune, which costs six, is ever cut by the byte rule.
+// 800 and only an escaped rune, which costs up to ten (`\U` and eight digits), is ever cut by the byte rule.
 // The ceiling on the whole result is maxBytes plus the three bytes of "…".
 func Display(s string) string { return display(s, 200, 4*200) }
 
@@ -563,6 +563,12 @@ func (s Store) overlapping(target, key, owner string, now time.Time) (*Lease, er
 			// nobody holds. Here it is an ENCLOSING spelling -- an unreadable
 			// `o.lease` while this call claims `o/r` -- and skipping it is how a
 			// session walks past an organisation-wide claim it never read.
+			// But a file whose NAME cannot be about key cannot enclose it, and
+			// refusing every claim for one stray file is a denial of service
+			// (fileMayConcern, as Covering has it).
+			if !s.fileMayConcern(e.Name(), key) {
+				continue
+			}
 			return nil, fmt.Errorf("%w: it may enclose %s; remove it by hand once you know what wrote it", err, key)
 		}
 		if err != nil {
