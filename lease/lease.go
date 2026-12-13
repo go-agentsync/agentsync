@@ -418,6 +418,32 @@ func Display(s string) string {
 	return b.String()
 }
 
+// named is how a lease file's own NAME enters an error message, and it is the
+// only way it may: the directory is world-writable, so another session chooses
+// those bytes, and a file name may hold ANY byte but '/' and NUL. The gate
+// prints these errors verbatim in a refusal returned for every repository, on
+// all seven publish gates, every tool call -- text handed to another session's
+// model. Display escapes what a terminal or a model would act on and bounds
+// the length; the rest of the message is ours, so it stays intact.
+func named(p string) string { return Display(filepath.Base(p)) }
+
+// reason is WHY an operation on a path failed, with the path taken out.
+//
+// ⛔ A MESSAGE NOBODY FORMATTED STILL CARRIES THE NAME. os wraps every failed
+// file operation in an *os.PathError, whose Error() prints Path -- so
+// `fmt.Errorf("%w: %w", ErrUnread, err)` published the full path of a file
+// another session named, without a single verb for it in the format string.
+// Callers name the file themselves, through named, and pass the cause here.
+// Unwrapping keeps the errno, so errors.Is(err, fs.ErrPermission) and friends
+// still answer.
+func reason(err error) error {
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	return err
+}
+
 // escapeOf is the visible spelling of a rune a terminal or a model would act
 // on, and "" for a rune that is safe written as itself.
 //
@@ -860,7 +886,7 @@ func readAtMost(p string, limit int64) ([]byte, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%w: %w", ErrUnread, err)
+		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, named(p), reason(err))
 	}
 	defer f.Close()
 	// A lease reaches its name one of two ways, and both put a REGULAR file
@@ -878,17 +904,17 @@ func readAtMost(p string, limit int64) ([]byte, error) {
 	// swapped in between the check and the read.
 	info, err := statOpen(f)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, filepath.Base(p), err)
+		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, named(p), reason(err))
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("lease: %s is %s, not a regular file, so this tool never wrote it", filepath.Base(p), info.Mode().Type())
+		return nil, fmt.Errorf("lease: %s is %s, not a regular file, so this tool never wrote it", named(p), info.Mode().Type())
 	}
 	b, err := readAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, filepath.Base(p), err)
+		return nil, fmt.Errorf("%w: %s: %w", ErrUnread, named(p), reason(err))
 	}
 	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("%w: %s is larger than %d bytes", ErrOversize, filepath.Base(p), limit)
+		return nil, fmt.Errorf("%w: %s is larger than %d bytes", ErrOversize, named(p), limit)
 	}
 	return b, nil
 }
@@ -946,7 +972,7 @@ func (s Store) Covering(resource string) ([]Lease, error) {
 			// it" over it is a claim about bytes this tool never saw. The caller
 			// decides what to do with that -- the gate refuses rather than wave
 			// everyone through -- but it cannot decide what it is not told.
-			return nil, fmt.Errorf("lease %s is unreadable: %w", e.Name(), err)
+			return nil, fmt.Errorf("lease %s is unreadable: %w", Display(e.Name()), err)
 		}
 		if err != nil {
 			// A torn file is skipped here exactly as List skips it, and this used

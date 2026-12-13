@@ -280,7 +280,9 @@ func (g gateEnv) finish(repo, prog string) []string {
 	for _, l := range g.mine(repo) {
 		rel, kept, err := g.store.ReleaseUnlessKept(l.Resource, g.owner)
 		// Both names below come out of a file in a world-writable directory,
-		// and `mine` keys only on Owner, which is forgeable there -- so up to
+		// and the narrowest thing `mine` tests is Owner, which is forgeable
+		// there (it also wants a live lease and SameRepository, `:269`, so
+		// forging the owner is the ceiling and not a free choice) -- so up to
 		// MaxResourceLen attacker-chosen bytes reach these notices, and a
 		// notice is handed to ANOTHER session's model. They go through
 		// lease.Display for the same reason `claims` does: it makes an escape

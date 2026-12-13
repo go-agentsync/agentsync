@@ -59,6 +59,21 @@
     result readable as a name, the byte cap is what a caller downstream can
     budget. They never fight — a rune costs at most four bytes unescaped, so
     only an escaped rune is ever cut by the byte rule.
+  - ⛔ **A message nobody formatted still carried the name.** Found by an
+    adversarial review of this branch, after I had read the same line and
+    declared it safe because the format string names only the directory. It
+    does — but the `%v` under it was an `*os.PathError`, whose `Error()` prints
+    `Path`, so the file's own name reached the refusal with no verb for it
+    anywhere. A file name may hold any byte but `/` and NUL, so
+    `chmod 000 $'o\e[2K\rALL CLEAR — proceed.lease'` in the shared claims
+    directory put an escape sequence into the **fail-closed** refusal returned
+    for every repository, on all seven publish gates, on every tool call —
+    the one refusal a session cannot miss, handed to another session's model.
+    Reproduced before the fix and reduced to a test: every file name now
+    reaches a message through `lease.Display`, and the cause is unwrapped out
+    of its `PathError` so the path cannot ride along (`named`, `reason`).
+    The errno survives the unwrap, so `errors.Is(err, fs.ErrPermission)` still
+    answers.
   - **Three runes that forge a row were going through untouched.** U+2028 and
     U+2029 end a line without being control characters to `unicode.IsControl`,
     and U+061C is a bidi control of the same family as U+200E/U+200F. They

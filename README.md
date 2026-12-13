@@ -470,6 +470,11 @@ proves nothing about a file that was never written through this tool:
   human looks this blocks **every** `gitpush`, `ghmerge` and `ghrelease` on the
   machine, not only work on that resource. That is still the lesser failure,
   and the only visible one: the error names the file, and one `rm` ends it.
+  The *file's name* is chosen by whoever left it there, so it is spelled out
+  before it is printed, like holder text below: the name reaches that refusal
+  only through `lease.Display`, and the cause is unwrapped out of its
+  `*os.PathError` first, because a `PathError` prints the path it carries even
+  where no format verb asks for it.
 - **Holder text is spelled out before it is printed.** `Owner`, `Resource` and
   `Note` are chosen by another session and land in refusals, in `claims`, and
   in the notices the gate hands to *another session's model*. An escape
@@ -480,9 +485,11 @@ proves nothing about a file that was never written through this tool:
   the weaker one: it is printed with `%q`, which escapes the same runes but
   bounds nothing, and the `MaxNoteLen` check sits in the *write* path
   (`lease.go:589`), so it holds only for a lease this tool wrote. A note in a
-  file written any other way is read back unbounded and printed in full — the
-  same gap this section's own heading warns about, still open, tracked with the
-  display-bounds follow-up rather than claimed as fixed here.
+  file written any other way is read back at whatever length it has and printed
+  in full: bounded only by `MaxLeaseFile` (64 KiB, `lease.go:803`), which is the
+  bound on the whole file and sixteen times the 4 KiB `MaxNoteLen` promises
+  — the same gap this section's own heading warns about, still open,
+  tracked with the display-bounds follow-up rather than claimed as fixed here.
 
 ## `.` is the worst resource name there is
 
