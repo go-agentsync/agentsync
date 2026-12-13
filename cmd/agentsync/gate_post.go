@@ -279,14 +279,24 @@ func (g gateEnv) finish(repo, prog string) []string {
 	var said []string
 	for _, l := range g.mine(repo) {
 		rel, kept, err := g.store.ReleaseUnlessKept(l.Resource, g.owner)
+		// Both names below come out of a file in a world-writable directory,
+		// and `mine` keys only on Owner, which is forgeable there -- so up to
+		// MaxResourceLen attacker-chosen bytes reach these notices, and a
+		// notice is handed to ANOTHER session's model. They go through
+		// lease.Display for the same reason `claims` does: it makes an escape
+		// sequence or a forged newline visible instead of letting it rewrite
+		// what that model reads, and it bounds the result. The raw values stay
+		// for the store call above, which must address the real file.
+		name := lease.Display(l.Resource)
+		why := lease.Display(kept)
 		switch {
 		case err != nil:
-			said = append(said, fmt.Sprintf("agentsync: %s succeeded but the lease on %s could not be released: %v", prog, l.Resource, err))
+			said = append(said, fmt.Sprintf("agentsync: %s succeeded but the lease on %s could not be released: %v", prog, name, err))
 		case rel:
-			said = append(said, fmt.Sprintf("agentsync: %s succeeded, so the lease on %s is released. Claim it again before publishing more (claim --keep-lease \"<why>\" holds it across a merge).", prog, l.Resource))
+			said = append(said, fmt.Sprintf("agentsync: %s succeeded, so the lease on %s is released. Claim it again before publishing more (claim --keep-lease \"<why>\" holds it across a merge).", prog, name))
 		case kept != "":
 			said = append(said, fmt.Sprintf("agentsync: %s succeeded; the lease on %s is KEPT (%s). It still goes idle after %s without activity, and release it when the work is done: agentsync release %s",
-				prog, l.Resource, kept, g.idleText(), l.Resource))
+				prog, name, why, g.idleText(), name))
 		}
 	}
 	return said
@@ -304,7 +314,9 @@ func (g gateEnv) idleText() string {
 func (g gateEnv) touch(repo string, errOut io.Writer) {
 	for _, l := range g.mine(repo) {
 		if _, err := g.store.Touch(l.Resource, g.owner); err != nil {
-			fmt.Fprintf(errOut, "agentsync gate: could not record activity on %s: %v\n", l.Resource, err)
+			// Same reasoning as finish: Touch gets the real name, the notice
+			// gets the spelled-out one.
+			fmt.Fprintf(errOut, "agentsync gate: could not record activity on %s: %v\n", lease.Display(l.Resource), err)
 		}
 	}
 }

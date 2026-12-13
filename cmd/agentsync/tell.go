@@ -56,7 +56,11 @@ func holdsWhat(ls []lease.Lease, s string) string {
 	now := time.Now()
 	for _, l := range ls {
 		if short(l.Owner) == s && !l.Expired(now) {
-			held = append(held, l.Resource)
+			// The refusal naming these resources is read by another session
+			// and its model, and every name in it was written by whoever owns
+			// the file -- so each is spelled out and bounded, like the names
+			// `claims` prints.
+			held = append(held, lease.Display(l.Resource))
 		}
 	}
 	if len(held) == 0 {

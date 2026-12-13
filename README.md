@@ -448,9 +448,11 @@ proves nothing about a file that was never written through this tool:
   nothing naming the file. Every lease is opened non-blocking now, and a
   descriptor that is not a regular file is refused by name. Two ports go
   without this, `js/wasm` and `wasip1/wasm`, because neither defines
-  `O_NONBLOCK` and neither has an open-time substitute; two CI lanes hold that
-  claim, since the version of it that no step could contradict is how the
-  previous one shipped wrong.
+  `O_NONBLOCK`; `lease/nonblock_wasm.go` names the source lines showing that
+  what each offers instead acts *after* the open. The `go vet` lanes added for
+  those ports hold the *compile* on them, not that claim — a platform claim no
+  step can contradict is how the previous one shipped wrong, and what
+  contradicts this one is a citation a reader can open.
 - **Work is linear in the input.** `Normalize` strips every leading scheme in
   one pass. Written as one strip per pass of its fixpoint loop, 128 KiB of
   repeated `https://` did not finish in 10 seconds — measured — and that is the
@@ -474,9 +476,13 @@ proves nothing about a file that was never written through this tool:
   sequence in a name rewrites the deadline a reader sees; a newline forges a
   row. `Owner` and `Resource` go through `lease.Display`, which makes every
   such rune visible — including the right-to-left overrides that are invisible
-  in a diff — and bounds the result. `Note` takes a different path: it is
-  printed with `%q`, which escapes the same runes but bounds nothing, so its
-  length is held on the way to disk instead.
+  in a diff — and bounds the result. `Note` takes a different path, and it is
+  the weaker one: it is printed with `%q`, which escapes the same runes but
+  bounds nothing, and the `MaxNoteLen` check sits in the *write* path
+  (`lease.go:589`), so it holds only for a lease this tool wrote. A note in a
+  file written any other way is read back unbounded and printed in full — the
+  same gap this section's own heading warns about, still open, tracked with the
+  display-bounds follow-up rather than claimed as fixed here.
 
 ## `.` is the worst resource name there is
 
