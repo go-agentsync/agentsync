@@ -4,7 +4,13 @@
 // darwin and windows said nothing about the configuration that broke. A
 // positive list also cannot rot the day a GOOS without the call is added.
 //
-//go:build aix || darwin || dragonfly || freebsd || linux || netbsd || openbsd
+// This list is MEASURED, not recalled: the first version of it said "aix" too,
+// and aix has no syscall.Mkfifo either, so the sentence above was false about
+// its own list until GOOS=aix go vet refuted it (2026-12-13). The six names
+// below are the GOOS of every file declaring "func Mkfifo" in go1.27.5's
+// syscall package; ios and the other darwin variants satisfy "darwin".
+//
+//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
 
 package lease
 
