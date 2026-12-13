@@ -146,7 +146,9 @@
 ## v0.20.0 - 2026-12-13
 
 - Dependencies updated (#50, #63, #65), each with the matching pin in
-  `.github/workflows/ci.yml`. No code change.
+  `.github/workflows/ci.yml`: the Go directive goes from 1.27.4 to 1.27.5,
+  agentscope to v0.27.0, gitsafe to v0.92.0, `x/mod` to v0.44.0 and `x/sys` to
+  v0.51.0. No code change.
 
 ## v0.19.0 - 2026-11-29
 
@@ -180,9 +182,9 @@
 
 - **The per-lease file lock is an OS advisory lock** (`flock`; `LockFileEx` on
   Windows) instead of a `.lock` file removed once it is old: it is released when
-  a session dies, even by `kill -9`. v0.15.x sessions still see it as held, so the old race
-  remains until every session runs v0.16.0 or later (README, "The file lock").
-  (#58)
+  a session dies, even by `kill -9`. v0.15.x sessions do not take that lock,
+  so the old race remains until every session runs v0.16.0 or later (README,
+  "The file lock"). (#58)
 
 ## v0.15.1 - 2026-11-28
 
@@ -251,6 +253,7 @@
   stands as its own resource, because a name without a slash is a legitimate
   worktree topic here and nothing in it says who the owner is. That half
   landed separately in #57, and #23 is closed.
+
 ## v0.13.1 - 2026-11-23
 
 - ⛔ **v0.13.0 could not be installed, and nothing here could have noticed.**
@@ -501,7 +504,9 @@ where it is: a tag is never moved or reused.
 
 ## v0.5.1 - 2026-10-18
 
-- CI only: a vulnerability scan joins the lanes (#13). No change to the program.
+- CI: a vulnerability scan joins the lanes, and the Go directive is raised from
+  1.27.1 to 1.27.2, the release carrying the fixes for nine standard-library
+  advisories. No change to the program's behaviour. (#13)
 
 ## v0.5.0 - 2026-10-17
 
@@ -522,6 +527,9 @@ where it is: a tag is never moved or reused.
 
 - The memory index a command writes to follows the session, not the working
   directory. (#9)
+- CI only: the workflow says which Go toolchain ran, so a measurement can be
+  attributed (#7), and a new lane catches a workflow error nothing else can
+  (#8).
 
 ## v0.1.0 - 2026-10-05
 
@@ -529,5 +537,4 @@ where it is: a tag is never moved or reused.
   time to live; one key per resource, whatever name it was given, and a lease
   file is never half written. `mem-add`, `mem-verify`, `orphans` and `mem-fold`
   keep the memory index from losing or hiding entries.
-- The Go floor is 1.27.1, and CI gained a lane that catches workflow errors
-  nothing else can. (#5, #6, #7, #8)
+- The Go floor is 1.27.1. (#5, #6)
