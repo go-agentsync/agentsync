@@ -40,14 +40,26 @@ func assertRefusalIsReadable(t *testing.T, dir, msg string) {
 // writeHostile puts the fixture in dir, or skips the subtest. A file system
 // that forbids bytes 1-31 in a name cannot host this fixture at all (Windows
 // does forbid them), and that is a property of the file system, not a defect in
-// the code under test. The control write beside dir keeps a directory that is
-// broken for some other reason from passing as "this name is forbidden here":
-// it goes next to dir, never inside it, because every file inside is a lease
-// Covering would then read.
+// the code under test. The control write keeps a directory that is broken for
+// some other reason from passing as "this name is forbidden here".
+//
+// The control goes INSIDE dir and is removed again before anything reads the
+// directory. It used to go next to dir, to keep Covering from reading it as a
+// lease, but a write to the parent proves the PARENT is writable and says
+// nothing about dir -- so a dir that rejected every name would have skipped the
+// subtest with "this file system cannot hold a name carrying control bytes",
+// which is the skip firing for a reason that is not the one it states. A skip
+// that can fire for the wrong reason is a test that disappears quietly, and
+// this subtest holds the one sink the whole publish gate depends on. Removing
+// the control before returning gives both properties at once.
 func writeHostile(t *testing.T, dir string, b []byte) string {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(filepath.Dir(dir), "control"), []byte("{}"), 0o600); err != nil {
-		t.Fatalf("a plain name cannot be written here either, so nothing about the hostile one is measured: %v", err)
+	control := filepath.Join(dir, "control")
+	if err := os.WriteFile(control, []byte("{}"), 0o600); err != nil {
+		t.Fatalf("a plain name cannot be written in %s either, so nothing about the hostile one is measured: %v", Display(filepath.Base(dir)), err)
+	}
+	if err := os.Remove(control); err != nil {
+		t.Fatalf("the control file cannot be removed, so it would be read as a lease: %v", err)
 	}
 	p := filepath.Join(dir, hostileName)
 	if err := os.WriteFile(p, b, 0o600); err != nil {
