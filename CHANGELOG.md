@@ -66,6 +66,18 @@
     writer, once in the test's oracle — and both copies asked
     `unicode.IsControl`. There is one `escapeOf` now, and the test asks *it*:
     a rule with two copies is a rule that can be right in one of them.
+  - ⛔ **A lease file whose OPEN never returns wedged the whole machine.** The
+    worst thing a session could leave in the shared claims directory is not a
+    bad lease but a named pipe: `os.OpenFile` on a FIFO with no writer blocks
+    forever, so every other session's next claim, and every `gitpush` gate,
+    stopped inside the read — no timeout, no error, nothing to remove by hand
+    because nothing said which file. Every read of a lease now opens
+    non-blocking, and a descriptor that turns out not to be a regular file is
+    refused by name. The guard is absent on `js/wasm` and `wasip1/wasm`
+    alone: neither defines `O_NONBLOCK` and neither has an open-time
+    substitute, which is stated in `lease/nonblock_wasm.go` and held by two CI
+    lanes, because a claim about a platform that no step can contradict is how
+    this one shipped green in the first place.
 
 - **The clone directory is the same repository** (#23). `go-gitsafe/gitsafe` and
   `go-gitsafe-gitsafe` were two leases, and on 2026-11-22 they were held *at the

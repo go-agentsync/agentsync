@@ -438,9 +438,19 @@ claim and every gate reads all of it. So the cost of what one session writes
 there is paid by everybody else's next claim, and no privilege is needed to
 write it — only a file in a directory everyone already uses.
 
-Four rules follow. Each bound is read-side, because checking on the way in
+Five rules follow. Each bound is read-side, because checking on the way in
 proves nothing about a file that was never written through this tool:
 
+- **The read must be able to return at all.** Before any bound can apply, the
+  file has to open, and `os.OpenFile` on a named pipe with no writer blocks
+  forever: one FIFO in the claims directory stopped every other session's next
+  claim and every publish gate *inside the open*, with no timeout, no error and
+  nothing naming the file. Every lease is opened non-blocking now, and a
+  descriptor that is not a regular file is refused by name. Two ports go
+  without this, `js/wasm` and `wasip1/wasm`, because neither defines
+  `O_NONBLOCK` and neither has an open-time substitute; two CI lanes hold that
+  claim, since the version of it that no step could contradict is how the
+  previous one shipped wrong.
 - **Work is linear in the input.** `Normalize` strips every leading scheme in
   one pass. Written as one strip per pass of its fixpoint loop, 128 KiB of
   repeated `https://` did not finish in 10 seconds — measured — and that is the
@@ -454,14 +464,19 @@ proves nothing about a file that was never written through this tool:
   opposite case — nobody here has seen the bytes that would say *alice holds
   this until 16:00* — so `agentsync` refuses it instead of deleting it and
   taking the resource, and the publish gate refuses rather than waving everyone
-  through. It wedges that resource until a human looks, which is the lesser
-  failure and the only visible one: the error names the file.
+  through. Be plain about the cost: the gate is not per-resource, so until a
+  human looks this blocks **every** `gitpush`, `ghmerge` and `ghrelease` on the
+  machine, not only work on that resource. That is still the lesser failure,
+  and the only visible one: the error names the file, and one `rm` ends it.
 - **Holder text is spelled out before it is printed.** `Owner`, `Resource` and
   `Note` are chosen by another session and land in refusals, in `claims`, and
   in the notices the gate hands to *another session's model*. An escape
   sequence in a name rewrites the deadline a reader sees; a newline forges a
-  row. `lease.Display` makes every such rune visible, including the
-  right-to-left overrides that are invisible in a diff.
+  row. `Owner` and `Resource` go through `lease.Display`, which makes every
+  such rune visible — including the right-to-left overrides that are invisible
+  in a diff — and bounds the result. `Note` takes a different path: it is
+  printed with `%q`, which escapes the same runes but bounds nothing, so its
+  length is held on the way to disk instead.
 
 ## `.` is the worst resource name there is
 
