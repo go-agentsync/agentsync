@@ -491,6 +491,21 @@ proves nothing about a file that was never written through this tool:
   `MaxNoteLen` promises
   — the same gap this section's own heading warns about, still open,
   tracked with the display-bounds follow-up rather than claimed as fixed here.
+- **Every shared file has a reader bound and the same writer bound.**
+  `lease.MaxMessageText` is 8 KiB: `tell` refuses more, and `lease.DisplayText`
+  prints any accepted message whole, even when every byte escapes to six (a test
+  names it); its ceiling is six bytes per accepted byte. An inbox is at most
+  1 MiB, a queue 64 KiB, and `takes.log` 1 MiB: `messages` and the take log are
+  read whole, and a take that would pass the bound is not written. `tell -f
+  <file>` opens without blocking, refuses anything that is not a regular file
+  by name (a FIFO no longer hangs the command), and refuses a file over 16 KiB
+  before reading it.
+- **An unreadable answer is never an empty one.** `Store.Inventory` returns
+  the leases it read *and* the files it could not; `claims` prints `UNREAD
+  <file>` for each and says "no readable lease holds it (N unread)" instead of
+  "nobody holds it", and `tell` lists them instead of saying NOBODY. `Takes`
+  returns an error naming `takes.log` when its last 1 MiB holds no line break,
+  not an empty list.
 
 ## `.` is the worst resource name there is
 

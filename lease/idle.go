@@ -363,11 +363,10 @@ func (s Store) recordTake(prev Lease, to string, now time.Time) {
 	t := Take{Resource: prev.Resource, From: prev.Owner, To: to, At: now, IdleFor: idle.String()}
 	body, _ := json.Marshal(t) // a struct of strings and a time cannot fail to marshal
 	// O_NONBLOCK: a FIFO at takes.log must not stop the take-over that is
-	// recording itself. And the log has a ceiling: Takes reads only a tail, so
-	// the older lines are already unread, and growing past maxTakesFile would be
-	// disk spent on nobody.
+	// recording itself. And the log has a ceiling equal to what Takes reads, so
+	// nothing this program writes is ever unreadable.
 	if f, err := os.OpenFile(s.takesPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY|openNonBlock, 0o644); err == nil {
-		if info, serr := f.Stat(); serr == nil && info.Mode().IsRegular() && info.Size() < maxTakesFile {
+		if info, serr := f.Stat(); serr == nil && info.Mode().IsRegular() && info.Size()+int64(len(body))+1 <= maxTakesFile {
 			f.Write(append(body, '\n'))
 		}
 		f.Close()
@@ -383,8 +382,10 @@ func (s Store) recordTake(prev Lease, to string, now time.Time) {
 // ⛔ ONLY THE LAST maxTakesRead BYTES ARE READ. The log is appended to by every
 // take-over and never truncated, in a directory every session writes, so
 // os.ReadFile read whatever size it had grown to -- or whatever anybody had made
-// it. The newest takes are the ones a reader wants, so the bound is on the tail:
-// a log longer than that costs its oldest lines, not the whole answer.
+// it. recordTake never grows the log past that bound, so a log this program
+// wrote is read whole. A longer one was made by someone else: its oldest lines
+// are cut, and if what remains holds no line break at all the answer is an
+// ErrUnread naming the file -- never an empty list.
 func (s Store) Takes() ([]Take, error) {
 	b, err := readTail(s.takesPath(), maxTakesRead)
 	if errors.Is(err, os.ErrNotExist) {
@@ -406,8 +407,10 @@ func (s Store) Takes() ([]Take, error) {
 // maxTakesRead bounds what Takes reads from takes.log.
 const maxTakesRead = 1 << 20
 
-// maxTakesFile is the size past which recordTake stops appending.
-const maxTakesFile = 16 << 20
+// maxTakesFile is the size recordTake never lets the log pass. It IS the
+// reader's bound: a bound on the reader is a bound on its writer too, so a log
+// this program wrote is always read whole (TestATakeAtTheBoundIsReadBack).
+const maxTakesFile = maxTakesRead
 
 // readTail reads the last limit bytes of the regular file at p, without ever
 // blocking on it. When it had to cut, the first line is dropped: it begins
@@ -444,7 +447,10 @@ func tailOf(f *os.File, p string, limit int64) ([]byte, error) {
 		if i := bytes.IndexByte(b, '\n'); i >= 0 {
 			b = b[i+1:]
 		} else {
-			b = nil
+			// ⛔ AN UNREAD ANSWER IS NOT AN EMPTY ONE. Returning nothing here made
+			// a log whose last limit bytes hold no line break read exactly as a
+			// missing log, "no take-over was ever recorded".
+			return nil, fmt.Errorf("%w: the last %d bytes of %s hold no line break, so no record in them can be told apart", ErrUnread, limit, named(p))
 		}
 	}
 	return b, nil

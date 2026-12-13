@@ -61,6 +61,13 @@ func TestAFifoWhereAFileIsExpectedIsRefusedNotWaitedOn(t *testing.T) {
 		s.recordTake(Lease{Resource: "o/r", Owner: "a"}, "b", time.Unix(1000, 0))
 	})
 
+	fifo(s.Dir + "/note.txt")
+	within(t, "ReadMessageFile", func() {
+		if b, err := ReadMessageFile(s.Dir + "/note.txt"); err == nil || b != nil {
+			t.Errorf("a pipe was read as a message file: %q, %v", b, err)
+		}
+	})
+
 	fifo(s.Dir + "/x.lock")
 	within(t, "readSmall", func() {
 		if b := readSmall(s.Dir + "/x.lock"); b != nil {

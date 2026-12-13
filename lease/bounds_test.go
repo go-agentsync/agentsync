@@ -72,11 +72,56 @@ func TestDisplayTextKeepsAHandoverDisplayDoesNot(t *testing.T) {
 	if got := DisplayText(long); got != long {
 		t.Errorf("DisplayText cut a 3000-byte message to %d bytes", len(got))
 	}
-	if got := DisplayText(strings.Repeat("a", 2*MaxMessageText)); len(got) > 4*MaxMessageText {
+	if got := DisplayText(strings.Repeat("a", 2*MaxMessageText)); len(got) != MaxMessageText+len("…") {
+		t.Errorf("DisplayText of twice the bound printed %d bytes, want %d", len(got), MaxMessageText+len("…"))
+	}
+	if got := DisplayText(strings.Repeat("\x01", 2*MaxMessageText)); len(got) > maxDisplayText+len("…") {
 		t.Errorf("DisplayText is unbounded: %d bytes", len(got))
 	}
 	if got := DisplayText("x\x1b[2Ky​\U000E0041"); strings.ContainsAny(got, "\x1b​\U000E0041") {
 		t.Errorf("DisplayText let a control through: %q", got)
+	}
+}
+
+// The reader and the writer agree about how long a message is: whatever Tell
+// accepts, in the worst escaping (a control byte costs six), DisplayText prints
+// whole. This is the test that names the promise on MaxMessageText.
+func TestDisplayTextNeverCutsWhatTellAccepted(t *testing.T) {
+	for _, text := range []string{
+		strings.Repeat("\x01", MaxMessageText),
+		strings.Repeat("a\t", MaxMessageText/2),
+		strings.Repeat("​", MaxMessageText/3),
+		strings.Repeat("\U000E0041", MaxMessageText/4),
+		strings.Repeat("a", MaxMessageText),
+	} {
+		s := store(t, time.Unix(1000, 0))
+		if _, err := s.Tell("o/r", "alice", text); err != nil {
+			t.Fatalf("Tell refused %d bytes: %v", len(text), err)
+		}
+		live, _, err := s.Messages("o/r", 0)
+		if err != nil || len(live) != 1 {
+			t.Fatalf("Messages = %d, %v", len(live), err)
+		}
+		if got := DisplayText(live[0].Text); strings.HasSuffix(got, "…") {
+			t.Errorf("a %d-byte message Tell accepted was cut when printed (%d bytes)", len(text), len(got))
+		}
+	}
+}
+
+// tell -f reads through ReadMessageFile: bounded before it is held in memory.
+func TestReadMessageFileRefusesWhatTellCouldNotAccept(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "note.txt")
+	if err := os.WriteFile(p, []byte(strings.Repeat("x", MaxMessageText)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := ReadMessageFile(p); err != nil || len(b) != MaxMessageText+1 {
+		t.Errorf("a message at the bound with its newline: %d bytes, %v", len(b), err)
+	}
+	if err := os.WriteFile(p, bytes.Repeat([]byte("x"), 2*MaxMessageText+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := ReadMessageFile(p); !errors.Is(err, ErrOversize) || b != nil {
+		t.Errorf("a file past the bound was read: %d bytes, %v", len(b), err)
 	}
 }
 
@@ -265,17 +310,47 @@ func TestTakesReadsOnlyTheTail(t *testing.T) {
 	}
 }
 
-func TestRecordTakeStopsAppendingPastItsCeiling(t *testing.T) {
-	s := store(t, time.Unix(1000, 0))
-	if err := os.WriteFile(s.takesPath(), nil, 0o600); err != nil {
+// A bound on the reader is a bound on its writer: the log's ceiling is what
+// Takes reads, to the byte. A record that fits exactly is written and read
+// back; one more byte of room missing and nothing is written.
+func TestATakeAtTheBoundIsReadBack(t *testing.T) {
+	if maxTakesFile != maxTakesRead {
+		t.Fatalf("the writer's ceiling (%d) is not the reader's bound (%d)", int64(maxTakesFile), int64(maxTakesRead))
+	}
+	prev := Lease{Resource: "o/r", Owner: "a"}
+	at := time.Unix(1000, 0)
+
+	// The length of one record, measured from a log that holds only it.
+	probe := store(t, at)
+	probe.recordTake(prev, "b", at)
+	rec := fileSize(t, probe.takesPath())
+	if rec <= 0 {
+		t.Fatalf("recordTake wrote %d bytes", rec)
+	}
+
+	// Exactly one record of room: it is written, the log is exactly at the bound,
+	// and Takes returns it.
+	s := store(t, at)
+	if err := os.WriteFile(s.takesPath(), bytes.Repeat([]byte("\n"), int(maxTakesFile-rec)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Truncate(s.takesPath(), maxTakesFile); err != nil {
-		t.Fatal(err)
-	}
-	s.recordTake(Lease{Resource: "o/r", Owner: "a"}, "b", time.Unix(1000, 0))
+	s.recordTake(prev, "b", at)
 	if n := fileSize(t, s.takesPath()); n != maxTakesFile {
-		t.Errorf("takes.log grew from %d to %d past its ceiling", int64(maxTakesFile), n)
+		t.Fatalf("takes.log is %d bytes, want exactly the bound %d", n, int64(maxTakesFile))
+	}
+	ts, err := s.Takes()
+	if err != nil || len(ts) != 1 || ts[0].To != "b" {
+		t.Errorf("a take at the bound did not come back: %v, %v", ts, err)
+	}
+
+	// One byte short of room: refused, and the bytes on the disk say so.
+	s2 := store(t, at)
+	if err := os.WriteFile(s2.takesPath(), bytes.Repeat([]byte("\n"), int(maxTakesFile-rec+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s2.recordTake(prev, "b", at)
+	if n := fileSize(t, s2.takesPath()); n != maxTakesFile-rec+1 {
+		t.Errorf("takes.log grew from %d to %d past its ceiling", maxTakesFile-rec+1, n)
 	}
 }
 

@@ -108,7 +108,9 @@ func tell(args []string) error {
 		if text != "" {
 			return errors.New("-f and inline text are two ways to say the same thing: pass one")
 		}
-		b, err := os.ReadFile(*file)
+		// ⛔ Not os.ReadFile: a FIFO at this path would block the open inside the
+		// command, and a huge file would be held in memory before Tell refuses it.
+		b, err := lease.ReadMessageFile(*file)
 		if err != nil {
 			return fmt.Errorf("reading the message from %s: %w", *file, err)
 		}

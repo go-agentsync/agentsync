@@ -394,20 +394,25 @@ func dashedBare(dashed, bare string) bool {
 // four bytes, so 200 runes of any name a person would write always fit inside
 // 800 and only an escaped rune, which costs six, is ever cut by the byte rule.
 // The ceiling on the whole result is maxBytes plus the three bytes of "…".
-func Display(s string) string { return display(s, 200) }
+func Display(s string) string { return display(s, 200, 4*200) }
 
 // MaxMessageText bounds the text of one message, in bytes, at the WRITER:
-// Tell refuses more. It is also what DisplayText prints at most, so the reader
-// and the writer cannot disagree about how long a message is.
+// Tell refuses more. DisplayText is sized so that a text Tell accepted is never
+// cut when printed (TestDisplayTextNeverCutsWhatTellAccepted): the escaped form
+// of one byte costs at most six (`\u0001`), hence maxDisplayText.
 const MaxMessageText = 8 << 10
+
+// maxDisplayText is the most bytes DisplayText prints, before its "…": six per
+// accepted byte, the worst case of escaping.
+const maxDisplayText = 6 * MaxMessageText
 
 // DisplayText is Display for free text a person wrote on purpose -- a message --
 // where 200 runes would cut a handover in half. The escaping is the same, and so
-// is the guarantee that the result is bounded; only the length differs.
-func DisplayText(s string) string { return display(s, MaxMessageText) }
+// is the guarantee that the result is bounded (maxDisplayText bytes plus the
+// three of "…"); only the length differs.
+func DisplayText(s string) string { return display(s, MaxMessageText, maxDisplayText) }
 
-func display(s string, maxRunes int) string {
-	maxBytes := 4 * maxRunes
+func display(s string, maxRunes, maxBytes int) string {
 	var b strings.Builder
 	n := 0
 	for _, r := range s {
@@ -881,6 +886,14 @@ var readAll = io.ReadAll
 // stat of a descriptor we already hold open fails for no reason this package
 // can produce, and the branch below still has to be exercised.
 var statOpen = (*os.File).Stat
+
+// ReadMessageFile reads the text of a message from the file at p for `tell -f`:
+// opened without blocking, refused by name when it is not a regular file, and
+// refused past MaxMessageText plus the room a trailing newline and surrounding
+// blanks may take -- before it is held in memory.
+func ReadMessageFile(p string) ([]byte, error) {
+	return readAtMost(p, 2*MaxMessageText)
+}
 
 func readAtMost(p string, limit int64) ([]byte, error) {
 	// ⛔ O_NONBLOCK, because the OPEN is the hazard, not the read. A .lease

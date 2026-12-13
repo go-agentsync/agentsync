@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- ⛔ **A bound on a reader is a bound on its writer, and an unread answer is
+  not an empty one.**
+  - New exported API: `Store.Inventory` (the leases read and the files that
+    could not be, named), `lease.DisplayText`, `lease.MaxMessageText` (8 KiB)
+    and `lease.ReadMessageFile`.
+  - `claims` prints `UNREAD <file>` and "no readable lease holds it (N unread)"
+    where it used to say "nobody holds it"; `tell` lists the unread files
+    instead of saying NOBODY.
+  - `takes.log` was read 1 MiB at a time but written up to 16 MiB: the program
+    wrote 15 MiB it could never read back. The writer's ceiling is now the
+    reader's, to the byte, and a test writes a record that exactly fits and
+    reads it back. `Takes` returns an error naming the file, not an empty list,
+    when the tail it reads holds no line break.
+  - `DisplayText` printed four times `MaxMessageText` bytes and still cut a
+    message `tell` had accepted (8 KiB of control bytes escape to 48 KiB). It
+    now prints every accepted message whole; a test pins it.
+  - `tell -f <FIFO>` hung inside the command, and `-f <huge file>` was read into
+    memory before being refused. It opens without blocking, refuses non-regular
+    files by name, and refuses a file over 16 KiB.
+
 - **A subagent's activity keeps its session alive.** `claim -wait` dropped a
   subagent's wait once the parent transcript had been quiet for the grace
   period, because the subagent writes to `<session>/subagents/agent-*.jsonl`,

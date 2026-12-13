@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,16 +10,26 @@ import (
 )
 
 // A tail of a log that holds no line break at all is a piece of ONE line whose
-// start was cut off: it is dropped whole, not handed back as if it were a
-// record.
-func TestATailWithNoLineBreakIsDroppedNotReturned(t *testing.T) {
+// start was cut off: no record in it can be told apart, so the answer is an
+// unread error naming the file -- never an empty one, which would read as a log
+// with no takes in it.
+func TestATailWithNoLineBreakIsUnreadNotEmpty(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "takes.log")
 	if err := os.WriteFile(p, []byte(strings.Repeat("x", 100)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	b, err := readTail(p, 8)
-	if err != nil || b != nil {
-		t.Errorf("readTail = %q, %v; want nothing and no error", b, err)
+	if !errors.Is(err, ErrUnread) || b != nil || !strings.Contains(err.Error(), "takes.log") {
+		t.Errorf("readTail = %q, %v; want no bytes and an unread error naming the file", b, err)
+	}
+	// And through Takes, as a caller sees it: not (nil, nil), the answer for a
+	// missing log.
+	s := store(t, time.Unix(1000, 0))
+	if err := os.WriteFile(s.takesPath(), []byte(strings.Repeat("x", 2*maxTakesRead)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ts, err := s.Takes(); !errors.Is(err, ErrUnread) || ts != nil {
+		t.Errorf("Takes of a log with an unreadable tail = %v, %v; want an unread error", ts, err)
 	}
 	// Control: the same file read whole is returned whole.
 	b, err = readTail(p, 1000)
