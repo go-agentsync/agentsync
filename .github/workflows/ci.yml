@@ -41,7 +41,16 @@ jobs:
       # go.mod said 1.26 on a sibling repository for weeks while its CI asked
       # for `stable` and ran 1.27, and the only way anybody noticed was reading
       # a job log for this line.
-      - run: go version
+      # The same step prints GOOS, GOARCH and CGO_ENABLED as this job's
+      # steps see them by default (one value per line, in that order), because
+      # the package counts quoted in the vulngate comment below depend on that
+      # triplet and `ubuntu-latest` is a label that moves. The build step
+      # overrides CGO_ENABLED for itself only; every other step, the vulngate
+      # install included, runs under the printed value.
+      - name: toolchain
+        run: |
+          go version
+          go env GOOS GOARCH CGO_ENABLED
       - name: gofmt
         run: |
           drift=$(gofmt -l .)
@@ -221,18 +230,17 @@ jobs:
           # golang.org/x/mod's semver, module and internal/lazyregexp), and
           # 207 are the standard library. The count depends on the target:
           # CGO_ENABLED=0 gives 215/206 (same 4 local, 5 external), and the
-          # darwin/arm64 default of a developer's laptop gives 214/205. The
-          # figures above assume CGO_ENABLED=1 because that is what this
-          # lane sees: go's cgo doc says cgo "is enabled by default for native
-          # builds" and is off by default only when cross-compiling or when no
-          # C compiler is on PATH, and the ubuntu-latest image lists gcc
-          # (runner-images Ubuntu2404-Readme.md, read 2026-12-13). The partition
-          # (4 local, 5 external, 3 modules) is the same in all three. The
-          # three external MODULES are
-          # not diffed because they are not this module's code to change:
-          # both binaries record cobra v1.10.2,
-          # pflag v1.1.0 and x/mod v0.43.0, and `go version -m` is where that
-          # is read, not a file tree.
+          # darwin/arm64 default of a developer's laptop gives 214/205. These
+          # are examples per triplet, not a claim about this lane: the triplet
+          # the lane actually runs under is printed by the step named
+          # "toolchain" (its `go env GOOS GOARCH CGO_ENABLED` line, which is
+          # the value every step but "build" sees; "build" sets CGO_ENABLED=0
+          # for itself), so read that line in the run log and pick the matching
+          # count. The partition (4 local, 5 external, 3 modules) is the same
+          # in all three. The three external MODULES are not diffed because
+          # they are not this module's code to change: both binaries record
+          # cobra v1.10.2, pflag v1.1.0 and x/mod v0.43.0, and
+          # `go version -m` is where that is read, not a file tree.
           #
           # ⛔ The sha256 of the two BINARIES would have answered nothing for
           # THIS bump either, for the one-way reason just given: v0.226.0
