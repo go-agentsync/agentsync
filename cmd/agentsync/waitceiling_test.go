@@ -1031,6 +1031,7 @@ func oracleCases() []oracleCase {
 		{"a reflowed line numbered other than 1, which cannot interrupt a paragraph", w + " ask for a timeout\n2. next: 600000 ms\n", true},
 		{"a table row indented under the bullet, which is part of the item", w + " ask for a timeout\n  | 600000 | ms |\n- next\n", true},
 		{"parked in the NEXT bullet", w + " ask for a timeout\n- next: 600000 ms\n", false},
+		{"parked in the next bullet, past a blank line inside this one", w + " ask for a timeout\n\n  more of the item\n- next: 600000 ms\n", false},
 		{"parked in the next bullet, written with a `+` marker", w + " ask for a timeout\n+ next: 600000 ms\n", false},
 		{"parked in a numbered list after the bullet", w + " ask for a timeout\n1. next: 600000 ms\n", false},
 		{"parked in a fenced block after the bullet", w + " ask for a timeout\n```\n600000 ms\n```\n", false},
@@ -1105,8 +1106,11 @@ func TestTheTimeoutOracleReadsTheBulletAndTheWholeNumber(t *testing.T) {
 // ⛔ AND IT IS QUANTIFIED OVER THE CUTS AN OPENER CAN MAKE, WHICH ARE LINE
 // BOUNDARIES. The first spelling of this test asked it of every BYTE prefix, and
 // it went red at once, on two spans this very round added: `600000 msync calls`
-// refuses, and its first 31 bytes are `600000 ms`, which names the timeout. That
-// is not a flaw in the rule and not a reason to soften it -- it is the right
+// refuses, and the prefix ending at the span's 31st byte stops after `600000
+// ms`, which names the timeout. That byte offset is into the SPAN, witness and
+// all, not into the fragment quoted here, and the assertion below reads it from
+// strings.Index rather than from this sentence. That early end is not a flaw in
+// the rule and not a reason to soften it -- it is the right
 // edge of the unit working. No opener can make that cut: opensABlock is asked
 // about a LINE, and a span therefore ends where a line ends. The mid-word cut is
 // asserted below as the counterexample the quantification is drawn around,
@@ -1132,18 +1136,34 @@ func TestTheTimeoutOracleReadsTheBulletAndTheWholeNumber(t *testing.T) {
 // file; an argument that exists only in a reviewer's head is not a check.
 //
 // ⛔ AND IT COUNTS WHAT IT READ, AT A GRAIN THAT CAN GO RED. A loop that iterates
-// nothing passes, so the number of spans examined is checked against the number
-// the table owes -- derived from the table itself, not written down here -- and
-// the number of CUTS is checked per span against the number its own line
-// terminators imply. The first spelling asked only `cuts < refusing`, which no
-// table can falsify: index 0 is a cut of every span, so that clause is one
-// comparison that is true by construction, and it read as a bound while bounding
-// nothing (measured on the merged round: owed 36, refusing 36, cuts 71).
+// nothing passes, so the number of CUTS is checked per span against the number
+// its own line terminators imply. The first spelling asked only `cuts <
+// refusing`, which no table can falsify: index 0 is a cut of every span, so that
+// clause is one comparison that is true by construction, and it read as a bound
+// while bounding nothing (measured on the merged round: owed 36, refusing 36,
+// cuts 71). Its replacement, a per-span count, was wrong on the SECOND spelling
+// too -- it ignored that two adjacent terminators make one boundary, not two --
+// and two reviewers measured that on a span the table already builds (`after a
+// blank line, still indented under the bullet`: set 5, formula 6), green only
+// because that row is a `true` one and so is never swept. The REFUSING twin of
+// that shape is a row of the table now, so the arithmetic below is exercised
+// rather than asserted of itself. A count derived from the table's own shapes
+// can be wrong twice over; that it CAN is the whole difference from the clause
+// it replaces.
 func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
-	refusing, cuts := 0, 0
+	refusing, withAdjacent := 0, 0
 	for _, c := range oracleCases() {
 		span := bulletSpan(c.doc, oracleWitness)
-		if namesTheWholeNumber(span, "600000", "ms") {
+		// Which rows get swept is decided by the TABLE, and the span is checked
+		// against it row by row. Selecting on the span instead, and comparing the
+		// two COUNTS at the end, is a proxy: two rows misread in opposite
+		// directions leave the totals equal, and the row this check exists for is
+		// then the unswept one. Named per row, they cannot cancel.
+		if got := namesTheWholeNumber(span, "600000", "ms"); got != c.want {
+			t.Errorf("%s: the span reads %v where the table owes %v, so this check would sweep the wrong rows: %q",
+				c.why, got, c.want, span)
+		}
+		if c.want {
 			continue
 		}
 		refusing++
@@ -1161,33 +1181,61 @@ func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
 					c.why, i, span[:i], span)
 			}
 		}
-		// Each terminator contributes its own index and the byte after it; index 0
-		// is a cut of every span, and the span's end is one more unless it
-		// coincides with a cut already counted -- a terminator ending the span, so
-		// that byte IS the end, or an EMPTY span, where the end is index 0 itself.
-		// That empty span is the witness-absent row, and this clause went red on it
-		// the first time it was written: a count derived from the table's own
-		// shapes can be wrong, which is the whole difference from the clause it
-		// replaces.
-		want := 2*strings.Count(span, "\n") + 1
-		if !strings.HasSuffix(span, "\n") && len(span) > 0 {
-			want++
+		// The boundaries are {0} union {len(span)} union T union {t+1 : t in T},
+		// where T holds the terminator indices. T and T+1 OVERLAP, exactly on the
+		// adjacent terminators: at a t whose successor byte is also a terminator,
+		// "the byte after t" and "the index of the next terminator" are the same
+		// integer. So they contribute 2*len(T) - adjacent, index 0 is one more
+		// unless the span opens on a terminator, and len(span) one more unless it
+		// ends on one. An EMPTY span has neither -- its end IS index 0 -- and it is
+		// the witness-absent row, on which this clause went red the first time it
+		// was written. strings.Count cannot supply `adjacent`: it does not overlap,
+		// and "\n\n\n" holds two adjacent pairs where Count(span, "\n\n") reads one.
+		terminators, adjacent := 0, 0
+		for i := 0; i < len(span); i++ {
+			if span[i] != '\n' {
+				continue
+			}
+			terminators++
+			if i+1 < len(span) && span[i+1] == '\n' {
+				adjacent++
+			}
+		}
+		if adjacent > 0 {
+			withAdjacent++
+		}
+		want := 1
+		if len(span) > 0 {
+			want = 2*terminators - adjacent
+			if span[0] != '\n' {
+				want++
+			}
+			if span[len(span)-1] != '\n' {
+				want++
+			}
 		}
 		if here != want {
-			t.Errorf("%s: cut %d boundaries of a %d-byte span holding %d terminator(s), where its own shape implies %d",
-				c.why, here, len(span), strings.Count(span, "\n"), want)
-		}
-		cuts += here
-	}
-	owed := 0
-	for _, c := range oracleCases() {
-		if !c.want {
-			owed++
+			t.Errorf("%s: cut %d boundaries of a %d-byte span holding %d terminator(s), %d of them adjacent, where its own shape implies %d",
+				c.why, here, len(span), terminators, adjacent, want)
 		}
 	}
-	if refusing != owed {
-		t.Fatalf("the check read %d refusing spans at %d cuts, where the table owes %d: it asserts less than it says",
-			refusing, cuts, owed)
+	// A loop that iterates nothing passes, so the table is asked to owe something.
+	// It owes it row by row above rather than by a total here: `refusing` is now
+	// the count of `false` rows by construction, and a clause true by construction
+	// reads as a bound while bounding nothing -- the defect this test was reopened
+	// for.
+	if refusing == 0 {
+		t.Fatalf("the table builds no refusing span, so this check read nothing: it asserts less than it says")
+	}
+	// And the adjacency term is EXERCISED, not merely written: without a swept
+	// span holding two terminators in a row, `adjacent` is zero everywhere and the
+	// arithmetic above is the arithmetic that was wrong, passing for want of a
+	// counterexample. That is how the second spelling stayed green -- the only
+	// shape that falsifies it sits on a `true` row. Delete the refusing twin from
+	// the table and this says so, instead of going quiet.
+	if withAdjacent == 0 {
+		t.Error("no swept span holds two adjacent terminators, so the adjacency correction is never exercised: " +
+			"the count would pass with that term removed, which is the spelling two reviewers measured wrong")
 	}
 	// ⛔ The counterexample the line-boundary quantification exists for. If a cut
 	// mid-word ever stopped turning this span into a passing one, the paragraph
