@@ -58,10 +58,68 @@ const gateUsage = "usage: agentsync gate --hook   (PreToolUse payload on stdin)\
 // program of the gated set and names no repository.
 const waitProg = "agentsync claim --wait"
 
-const backgroundWaitRefusal = "agentsync: `claim --wait` must not run in the background. A lease is granted to whoever is waiting, " +
+// foregroundWaitCeiling is the hard timeout of the tool that runs
+// `agentsync claim --wait`: ten minutes, the documented maximum of the Bash
+// tool every session on this machine goes through. It is not a limit of
+// agentsync's own, which is exactly why it is written down ONCE here.
+//
+// ⛔ The number was already known to this program and used by nobody. It sat
+// spelled out in prose inside backgroundWaitRefusal below while, 300 lines
+// away, holderRefusal prescribed `--wait 45m` -- four and a half times a
+// ceiling its own sibling names. Same file, same command, two answers. A
+// prescription that outlives the number it is supposed to respect is the shape
+// of the `gh pr checks --watch` rule that taught the error it was meant to
+// prevent: so every text that quotes a wait now DERIVES it, and claim() reads
+// the ceiling to refuse. Edit the constant, and the three messages follow.
+//
+// It is NOT placeMax, which is also ten minutes: that one bounds how long a
+// dead waiter's place blocks a free resource. Two quantities that happen to
+// agree today; coupling them would move one by editing the other.
+const foregroundWaitCeiling = 10 * time.Minute
+
+// foregroundWaitDefaultTimeout is what that same tool allows when nobody asks
+// for more: two minutes, a fifth of the ceiling above, which is its MAXIMUM.
+//
+// ⛔ THE RECIPE BELOW DIED AT TWO MINUTES WITHOUT IT. A refusal that prescribes
+// a nine-minute wait and says nothing about the timeout prescribes a wait killed
+// long before its deadline -- the defect this file exists to refuse, handed back
+// by the refusal's own advice. The ceiling is reachable only by a command that
+// asks for it, so the recipe NAMES the number to ask for.
+const foregroundWaitDefaultTimeout = 2 * time.Minute
+
+// prescribedWait is the duration every message here hands out: under the
+// ceiling, so the wait reaches its own deadline and the command that follows
+// it in the chain still gets to run.
+const prescribedWait = foregroundWaitCeiling - time.Minute
+
+// waitRecipe is the one foreground shape that works, quoted by the refusals.
+func waitRecipe(repo string) string {
+	return fmt.Sprintf("agentsync claim --wait %s %s && <the work> && agentsync release %s "+
+		"(give that one command a timeout of %d ms: the default %s kills it before the wait ends)",
+		prescribedWait, repo, repo, foregroundWaitCeiling.Milliseconds(), foregroundWaitDefaultTimeout)
+}
+
+// holderRefusal is what a publish into a repository a live lease covers is told.
+//
+// It is a function, and not inline where it is returned, so a test can read the
+// text it hands out without standing up a claims directory: this line is where
+// `--wait 45m` lived, and nothing could see it.
+func holderRefusal(repo, who, until, note string) string {
+	return fmt.Sprintf("agentsync: %s is claimed by another session, %s, until %s%s.\n"+
+		"This command publishes into it. Leave it to the holder, send them a message (agentsync tell %s ...), "+
+		"or wait for the lease: agentsync claim --wait %s %s",
+		repo, who, until, note, repo, prescribedWait, repo)
+}
+
+// backgroundWaitRefusal derives from foregroundWaitCeiling, so it cannot be a
+// const. It stays a package var rather than becoming a function: changing the
+// expression at the refusal's own call site reads, to the mutation gate, as a
+// refusal removed, and a cosmetic change does not earn a public derogation on a
+// message whose bytes do not move.
+var backgroundWaitRefusal = "agentsync: `claim --wait` must not run in the background. A lease is granted to whoever is waiting, " +
 	"and a background task outlives the turn that started it, so the lease would be held by nobody while the queue waits behind it.\n" +
-	"Wait in the foreground, in the turn that uses the lease: agentsync claim --wait 9m <repo> && <the work> && agentsync release <repo> " +
-	"(the Bash tool's own limit is ten minutes; repeat the foreground call if the holder has not finished)."
+	"Wait in the foreground, in the turn that uses the lease: " + waitRecipe("<repo>") +
+	fmt.Sprintf(" (the tool's own limit is %s; repeat the foreground call if the holder has not finished).", foregroundWaitCeiling)
 
 // isClaimWait reports whether args (after `agentsync`) are a claim that waits.
 func isClaimWait(args []string) bool {
@@ -383,10 +441,7 @@ func (g gateEnv) decide(repo string, errOut io.Writer) string {
 				"Take it: agentsync claim --note \"<what>\" %s -- the holder is told, and then retry.",
 				repo, short(other.Owner), note, int(now.Sub(other.LastActive())/time.Minute), g.idle, repo)
 		}
-		return fmt.Sprintf("agentsync: %s is claimed by another session, %s, until %s%s.\n"+
-			"This command publishes into it. Leave it to the holder, send them a message (agentsync tell %s ...), "+
-			"or wait for the lease: agentsync claim --wait 45m %s",
-			repo, short(other.Owner), other.Expires.Format("15:04:05"), note, repo, repo)
+		return holderRefusal(repo, short(other.Owner), other.Expires.Format("15:04:05"), note)
 	}
 	why := "no session holds " + repo
 	if expired != nil {

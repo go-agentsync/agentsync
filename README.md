@@ -20,7 +20,7 @@ happened to message and ask.
 
 ## What it does
 
-    agentsync claim [--ttl 45m] [--note "..."] [--keep-lease "<why>"] [--wait 30m [--every 15s]] <resource>...
+    agentsync claim [--ttl 45m] [--note "..."] [--keep-lease "<why>"] [--wait 9m [--every 15s]] <resource>...
     agentsync release <resource>...
     agentsync claims [--all] [--renewals K]
     agentsync tell [-f file] <resource> <what the holder needs to know>
@@ -124,7 +124,46 @@ Each is now a tool's job:
   (`run_in_background: true`). A lease is granted to whoever is waiting, and a
   background task outlives the turn that started it, so the lease sat held by
   nobody while the queue waited. Wait in the foreground, in the turn that uses
-  the lease: `agentsync claim --wait 9m <repo> && <the work> && agentsync release <repo>`.
+  the lease: `agentsync claim --wait 9m <repo> && <the work> && agentsync release <repo>`,
+  giving that one command a timeout of 600000 ms — ten minutes is the *maximum*
+  the tool allows, not what it gives you, and the default of two minutes kills a
+  nine-minute wait at a fifth of the way. That chain budgets nine of its ten
+  minutes for the wait, so it only fits work of under a minute: a lease granted
+  late leaves the work killed mid-way and `release` unrun, held until the
+  15-minute idle grace takes it. For anything longer, let the claim be the whole
+  command, read that it succeeded, and do the work and the `release` in the calls
+  that follow — the lease outlives the command that took it, by its `--ttl` (45
+  minutes by default) and the 15-minute idle grace, not by the process.
+- **A `--wait` of ten minutes or more is refused**, as soon as the flags are
+  read and before the claims directory is opened. Ten minutes is the hard
+  timeout of the tool that runs the command: at it and past it the wait never
+  reaches its own deadline, never reports, and the place in line lapses about
+  two minutes later, when the silence passes the 12-minute wait grace — while
+  the session that typed it goes on believing it is queued, on a lease that has
+  meanwhile changed holder. Three recorded waits, of 45m, 32m and 60m, across
+  two sessions on the night of 2026-11-22; the gate refused that shape only in
+  the background. The number now lives once, in `foregroundWaitCeiling`, and
+  every message that prescribes a wait derives from it — the refusal for a held
+  repository used to print `--wait 45m`, four and a half times the ceiling its
+  own sibling refusal names. Either wait inside one turn and repeat it, or
+  leave word and come back:
+  `agentsync tell <repo> "<what you need>"` outlives the session that sent it.
+  The refusal is unconditional, and that is a deliberate trade-off: a human at a
+  terminal has no ten-minute kill, and the queue machinery would serve a longer
+  wait correctly. Making the ceiling conditional means resolving, before any wait
+  begins, whether this process sits inside a harness turn — and a resolution that
+  fails inside a real turn makes the gate fail **open**, which is the exact
+  failure it was posed after three times. A caller who genuinely has the patience
+  repeats the nine-minute wait; a gate that guesses wrong costs a lease.
+  The prescriptions of this file and of the changelog are held to the ceiling by
+  a test (`TestTheDocumentationPrescribesExactlyTheWaitTheProgramDoes`), because
+  this very file prescribed `--wait 30m` six lines under the heading that
+  introduces the flag, and later handed out a `9m` bound to nothing while the
+  program derived its own. Under the ceiling is not yet inside the turn: ten
+  minutes is the tool's *maximum* timeout and two minutes is its default, so
+  every refusal that hands out the nine-minute wait names the timeout to ask for
+  (`TestTheRecipeNamesTheTimeoutItsWaitNeeds`) — a recipe that stays silent about
+  it prescribes, once more, a wait longer than the turn that would do the waiting.
 - **A lease idle for 15 minutes may be taken.** Idle means no claim, renewal or
   publish by the holder (an allowed gated command counts). The default is 15
   minutes because a CI run, a quota reset or a load wait costs the queue far more
@@ -242,7 +281,7 @@ to come back and ask by hand. The gap between *their lease lapsed* and *somebody
 noticed* is where two sessions pick up the same item — or where the waiting one
 decides to act anyway, which is the collision this tool exists to prevent.
 
-    agentsync claim --wait 30m --note "tag v0.8.2 once their work lands" go-embedded-ruby/ruby
+    agentsync claim --wait 9m --note "tag v0.8.2 once their work lands" go-embedded-ruby/ruby
 
 It says who holds it and why **once**, not on every retry, with how many
 sessions are ahead of it in line, and then one line when it gets in. If the deadline passes it returns the holder's refusal
