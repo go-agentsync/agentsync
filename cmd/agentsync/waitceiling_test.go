@@ -1103,20 +1103,42 @@ func TestTheTimeoutOracleReadsTheBulletAndTheWholeNumber(t *testing.T) {
 // span the table builds whose whole text names no timeout.
 //
 // ⛔ AND IT IS QUANTIFIED OVER THE CUTS AN OPENER CAN MAKE, WHICH ARE LINE
-// STARTS. The first spelling of this test asked it of every BYTE prefix, and it
-// went red at once, on two spans this very round added: `600000 msync calls`
+// BOUNDARIES. The first spelling of this test asked it of every BYTE prefix, and
+// it went red at once, on two spans this very round added: `600000 msync calls`
 // refuses, and its first 31 bytes are `600000 ms`, which names the timeout. That
 // is not a flaw in the rule and not a reason to soften it -- it is the right
 // edge of the unit working. No opener can make that cut: opensABlock is asked
-// about a LINE, and a span therefore ends where a line ends. The cuts quantified
-// over here are exactly the ones the span can have -- index 0, the byte after
-// each line terminator, and the span's own end -- and the mid-word cut is
+// about a LINE, and a span therefore ends where a line ends. The mid-word cut is
 // asserted below as the counterexample the quantification is drawn around,
 // rather than left in prose where the next reader would have to trust it.
 //
-// ⛔ AND IT COUNTS WHAT IT READ. A loop that iterates nothing passes, so the
-// number of spans examined is checked against the number the table owes --
-// derived from the table itself, not written down here.
+// ⛔ AND THE CUT bulletSpan ACTUALLY MAKES IS THE TERMINATOR'S OWN INDEX, ONE
+// BYTE EARLIER THAN THE LINE START. It returns `span[:nl]` with `span[nl] ==
+// '\n'`, so the terminator is NOT in the prefix. The first spelling of this test
+// quantified over index 0, the byte AFTER each terminator and the span's end,
+// and called that set "exactly the ones the span can have" -- which was false of
+// every one of them but the last: bulletSpan's own cut points lay OUTSIDE the
+// set, and a comment claiming a quantification it does not perform is this PR's
+// own defect class, found by two reviewers on the merged round. Both sets are
+// quantified over here, so the sentence is now true of the code.
+//
+// ⛔ AND THE OLD SET WAS SUFFICIENT FOR A REASON NOBODY HAD WRITTEN DOWN, which
+// is why it stayed green: if `span[:k]` names the timeout, so does
+// `span[:k+1]` when `span[k] == '\n'`. The match sits at the same place in both,
+// and a trailing terminator only lengthens what follows the unit -- `rest == ""`
+// already passes, and `'\n'` separates, so a passing prefix cannot be made to
+// refuse by appending it. Contrapositive: the line-start cut going green proves
+// the terminator cut green. The argument is sound and it was nowhere in the
+// file; an argument that exists only in a reviewer's head is not a check.
+//
+// ⛔ AND IT COUNTS WHAT IT READ, AT A GRAIN THAT CAN GO RED. A loop that iterates
+// nothing passes, so the number of spans examined is checked against the number
+// the table owes -- derived from the table itself, not written down here -- and
+// the number of CUTS is checked per span against the number its own line
+// terminators imply. The first spelling asked only `cuts < refusing`, which no
+// table can falsify: index 0 is a cut of every span, so that clause is one
+// comparison that is true by construction, and it read as a bound while bounding
+// nothing (measured on the merged round: owed 36, refusing 36, cuts 71).
 func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
 	refusing, cuts := 0, 0
 	for _, c := range oracleCases() {
@@ -1125,16 +1147,37 @@ func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
 			continue
 		}
 		refusing++
+		here := 0
 		for i := 0; i <= len(span); i++ {
-			if i != 0 && i != len(span) && span[i-1] != '\n' {
+			atBoundary := i == 0 || i == len(span) ||
+				span[i-1] == '\n' || // the start of a line: where the NEXT span begins
+				span[i] == '\n' // the terminator's own index: where bulletSpan cuts
+			if !atBoundary {
 				continue
 			}
-			cuts++
+			here++
 			if namesTheWholeNumber(span[:i], "600000", "ms") {
 				t.Errorf("%s: the span cut at byte %d names a timeout the whole span refuses: %q of %q",
 					c.why, i, span[:i], span)
 			}
 		}
+		// Each terminator contributes its own index and the byte after it; index 0
+		// is a cut of every span, and the span's end is one more unless it
+		// coincides with a cut already counted -- a terminator ending the span, so
+		// that byte IS the end, or an EMPTY span, where the end is index 0 itself.
+		// That empty span is the witness-absent row, and this clause went red on it
+		// the first time it was written: a count derived from the table's own
+		// shapes can be wrong, which is the whole difference from the clause it
+		// replaces.
+		want := 2*strings.Count(span, "\n") + 1
+		if !strings.HasSuffix(span, "\n") && len(span) > 0 {
+			want++
+		}
+		if here != want {
+			t.Errorf("%s: cut %d boundaries of a %d-byte span holding %d terminator(s), where its own shape implies %d",
+				c.why, here, len(span), strings.Count(span, "\n"), want)
+		}
+		cuts += here
 	}
 	owed := 0
 	for _, c := range oracleCases() {
@@ -1142,7 +1185,7 @@ func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
 			owed++
 		}
 	}
-	if refusing != owed || cuts < refusing {
+	if refusing != owed {
 		t.Fatalf("the check read %d refusing spans at %d cuts, where the table owes %d: it asserts less than it says",
 			refusing, cuts, owed)
 	}
