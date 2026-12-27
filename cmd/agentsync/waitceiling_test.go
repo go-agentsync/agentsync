@@ -1196,10 +1196,11 @@ func boundaryCount(span string) (count, terminators, adjacent int) {
 // evidence that was strongest and lived outside it.
 //
 // Both reviewers of this change proved boundaryCount's arithmetic by brute force
-// -- every string over {'a', '\n'} up to length 15, zero mismatches -- each in a
-// throwaway clone, which each then deleted. The strongest proof of the whole
-// round therefore existed only in two reports: an argument that lives in one
-// head is not a check, which is the complaint this very test was reopened for.
+// -- every string over {'a', '\n'}, one up to length 14 and one up to 15, zero
+// mismatches -- each in its own clone, outside this repository. The strongest
+// proof of the whole round therefore existed only in two reports: an argument
+// that lives in one head is not a check, which is the complaint this very test
+// was reopened for.
 //
 // It also reaches the two terms the table cannot reach. `span[0] != '\n'` is
 // UNEXERCISABLE from oracleCases(): bulletSpan opens every span on the witness,
@@ -1225,7 +1226,7 @@ func TestTheBoundaryCountIsTheBoundarySetOnEverySpan(t *testing.T) {
 	const maxLen = 14 // 2^15-1 = 32767 spans; the whole sweep runs in well under a second.
 	span := make([]byte, 0, maxLen)
 	var walk func(n int)
-	checked, withRun := 0, 0
+	checked, withRunOfThree := 0, 0
 	walk = func(n int) {
 		s := string(span)
 		got, terminators, adjacent := boundaryCount(s)
@@ -1234,8 +1235,12 @@ func TestTheBoundaryCountIsTheBoundarySetOnEverySpan(t *testing.T) {
 				s, got, want, terminators, adjacent)
 		}
 		checked++
-		if adjacent >= 2 {
-			withRun++
+		// A RUN of three, asked for literally. `adjacent >= 2` is NOT that shape:
+		// "\n\na\n\n" holds two DISJOINT pairs and no run, so a counter spelled that
+		// way would be published under a name and a number it does not hold -- the
+		// defect class this whole change is about, committed in the guard against it.
+		if strings.Contains(s, "\n\n\n") {
+			withRunOfThree++
 		}
 		if n == 0 {
 			return
@@ -1253,10 +1258,10 @@ func TestTheBoundaryCountIsTheBoundarySetOnEverySpan(t *testing.T) {
 	if want := 1<<(maxLen+1) - 1; checked != want {
 		t.Errorf("enumerated %d spans where every string over {'a','\\n'} up to %d bytes is %d", checked, maxLen, want)
 	}
-	if withRun == 0 {
+	if withRunOfThree == 0 {
 		t.Error("no enumerated span holds three terminators in a row, so this says nothing about adjacency above multiplicity one")
 	}
-	t.Logf("%d spans checked, %d of them holding a run of three or more terminators", checked, withRun)
+	t.Logf("%d spans checked, %d of them holding a run of three or more terminators", checked, withRunOfThree)
 }
 
 func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
@@ -1317,8 +1322,13 @@ func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
 	// "this span has an adjacent pair" are the same integer, so a flag-instead-of-
 	// count spelling survives a table that only ever reaches one -- which is what
 	// this guard let through when it asked for `> 0`. Three terminators in a row
-	// separate them: `adjacent` is 2 where a flag is 1. Drop either refusing row
-	// with a blank line and this says which multiplicity went missing.
+	// separate them: `adjacent` is 2 where a flag is 1. Drop the TWO-blank-line row
+	// and this goes red naming the multiplicity that went missing.
+	//
+	// It reads a MAX, so it is blind to the one-blank-line row: drop that one
+	// instead and this stays green at 2. That row is held by the per-row count
+	// comparison above, not by this line, and saying otherwise here would be one
+	// more sentence the code beside it does not perform.
 	if maxAdjacent < 2 {
 		t.Errorf("the most adjacent terminators any swept span holds is %d, so the adjacency term is not distinguished "+
 			"from a boolean flag: a span with three terminators in a row is what tells 2 from 1", maxAdjacent)
