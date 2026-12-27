@@ -1031,6 +1031,8 @@ func oracleCases() []oracleCase {
 		{"a reflowed line numbered other than 1, which cannot interrupt a paragraph", w + " ask for a timeout\n2. next: 600000 ms\n", true},
 		{"a table row indented under the bullet, which is part of the item", w + " ask for a timeout\n  | 600000 | ms |\n- next\n", true},
 		{"parked in the NEXT bullet", w + " ask for a timeout\n- next: 600000 ms\n", false},
+		{"parked in the next bullet, past a blank line inside this one", w + " ask for a timeout\n\n  more of the item\n- next: 600000 ms\n", false},
+		{"parked in the next bullet, past TWO blank lines inside this one", w + " ask for a timeout\n\n\n  more of the item\n- next: 600000 ms\n", false},
 		{"parked in the next bullet, written with a `+` marker", w + " ask for a timeout\n+ next: 600000 ms\n", false},
 		{"parked in a numbered list after the bullet", w + " ask for a timeout\n1. next: 600000 ms\n", false},
 		{"parked in a fenced block after the bullet", w + " ask for a timeout\n```\n600000 ms\n```\n", false},
@@ -1103,48 +1105,236 @@ func TestTheTimeoutOracleReadsTheBulletAndTheWholeNumber(t *testing.T) {
 // span the table builds whose whole text names no timeout.
 //
 // ⛔ AND IT IS QUANTIFIED OVER THE CUTS AN OPENER CAN MAKE, WHICH ARE LINE
-// STARTS. The first spelling of this test asked it of every BYTE prefix, and it
-// went red at once, on two spans this very round added: `600000 msync calls`
-// refuses, and its first 31 bytes are `600000 ms`, which names the timeout. That
-// is not a flaw in the rule and not a reason to soften it -- it is the right
+// BOUNDARIES. The first spelling of this test asked it of every BYTE prefix, and
+// it went red at once, on two spans this very round added: `600000 msync calls`
+// refuses, and the prefix ending at the span's 31st byte stops after `600000
+// ms`, which names the timeout. That byte offset is into the SPAN, witness and
+// all, not into the fragment quoted here, and the assertion below reads it from
+// strings.Index rather than from this sentence. That early end is not a flaw in
+// the rule and not a reason to soften it -- it is the right
 // edge of the unit working. No opener can make that cut: opensABlock is asked
-// about a LINE, and a span therefore ends where a line ends. The cuts quantified
-// over here are exactly the ones the span can have -- index 0, the byte after
-// each line terminator, and the span's own end -- and the mid-word cut is
+// about a LINE, and a span therefore ends where a line ends. The mid-word cut is
 // asserted below as the counterexample the quantification is drawn around,
 // rather than left in prose where the next reader would have to trust it.
 //
-// ⛔ AND IT COUNTS WHAT IT READ. A loop that iterates nothing passes, so the
-// number of spans examined is checked against the number the table owes --
-// derived from the table itself, not written down here.
+// ⛔ AND THE CUT bulletSpan ACTUALLY MAKES IS THE TERMINATOR'S OWN INDEX, ONE
+// BYTE EARLIER THAN THE LINE START. It returns `span[:nl]` with `span[nl] ==
+// '\n'`, so the terminator is NOT in the prefix. The first spelling of this test
+// quantified over index 0, the byte AFTER each terminator and the span's end,
+// and called that set "exactly the ones the span can have" -- which was false of
+// every one of them but the last: bulletSpan's own cut points lay OUTSIDE the
+// set, and a comment claiming a quantification it does not perform is this PR's
+// own defect class, found by two reviewers on the merged round. Both sets are
+// quantified over here, so the sentence is now true of the code.
+//
+// ⛔ AND THE OLD SET WAS SUFFICIENT FOR A REASON NOBODY HAD WRITTEN DOWN, which
+// is why it stayed green: if `span[:k]` names the timeout, so does
+// `span[:k+1]` when `span[k] == '\n'`. The match sits at the same place in both,
+// and a trailing terminator only lengthens what follows the unit -- `rest == ""`
+// already passes, and `'\n'` separates, so a passing prefix cannot be made to
+// refuse by appending it. Contrapositive: the line-start cut going green proves
+// the terminator cut green. The argument is sound and it was nowhere in the
+// file; an argument that exists only in a reviewer's head is not a check.
+//
+// ⛔ AND IT COUNTS WHAT IT READ, AT A GRAIN THAT CAN GO RED. A loop that iterates
+// nothing passes, so the number of CUTS is checked per span against the number
+// its own line terminators imply. The first spelling asked only `cuts <
+// refusing`, which no table can falsify: index 0 is a cut of every span, so that
+// clause is one comparison that is true by construction, and it read as a bound
+// while bounding nothing (measured on the merged round: owed 36, refusing 36,
+// cuts 71). Its replacement, a per-span count, was wrong on the SECOND spelling
+// too -- it ignored that two adjacent terminators make one boundary, not two --
+// and two reviewers measured that on a span the table already builds (`after a
+// blank line, still indented under the bullet`: set 5, formula 6), green only
+// because that row is a `true` one and so is never swept. The REFUSING twin of
+// that shape is a row of the table now, so the arithmetic below is exercised
+// rather than asserted of itself. A count derived from the table's own shapes
+// can be wrong twice over; that it CAN is the whole difference from the clause
+// it replaces.
+// boundaryCount is how many distinct byte offsets the sweep below must examine
+// for `span`, derived from the span's own shape rather than from the loop that
+// walks it. It also returns the two figures a failure needs to be readable.
+//
+// The boundaries are {0} union {len(span)} union T union {t+1 : t in T}, where T
+// holds the terminator indices. T and T+1 OVERLAP, exactly on the adjacent
+// terminators: at a t whose successor byte is also a terminator, "the byte after
+// t" and "the index of the next terminator" are the same integer. So they
+// contribute 2*len(T) - adjacent, index 0 is one more unless the span opens on a
+// terminator, and len(span) one more unless it ends on one. An EMPTY span has
+// neither -- its end IS index 0.
+//
+// strings.Count cannot supply `adjacent`: it does not overlap, and "\n\n\n"
+// holds two adjacent pairs where Count(span, "\n\n") reads one.
+//
+// It is a named function so that TestTheBoundaryCountIsTheBoundarySetOnEverySpan
+// can hold it against an independently written set, over every span shape rather
+// than over the handful the table happens to build.
+func boundaryCount(span string) (count, terminators, adjacent int) {
+	for i := 0; i < len(span); i++ {
+		if span[i] != '\n' {
+			continue
+		}
+		terminators++
+		if i+1 < len(span) && span[i+1] == '\n' {
+			adjacent++
+		}
+	}
+	if len(span) == 0 {
+		return 1, 0, 0
+	}
+	count = 2*terminators - adjacent
+	if span[0] != '\n' {
+		count++
+	}
+	if span[len(span)-1] != '\n' {
+		count++
+	}
+	return count, terminators, adjacent
+}
+
+// TestTheBoundaryCountIsTheBoundarySetOnEverySpan brings into the repository the
+// evidence that was strongest and lived outside it.
+//
+// Both reviewers of this change proved boundaryCount's arithmetic by brute force
+// -- every string over {'a', '\n'}, one up to length 14 and one up to 15, zero
+// mismatches -- one in a separate clone, one in a detached worktree of this
+// repository, as an untracked file. Neither ran where this suite runs, so the
+// strongest proof of the whole round reached this branch in no form but two
+// reports: an argument that lives in one head is not a check, which is the
+// complaint this very test was reopened for.
+//
+// It also reaches the two terms the table cannot reach. `span[0] != '\n'` is
+// UNEXERCISABLE from oracleCases(): bulletSpan opens every span on the witness,
+// which starts with '-', so no table row can ever falsify that clause. Here half
+// the domain opens on a terminator. The arithmetic is held against a set built
+// the naive way -- insert, let the map collapse the duplicates, count -- so the
+// overlap boundaryCount reasons about is something the oracle never has to know.
+func TestTheBoundaryCountIsTheBoundarySetOnEverySpan(t *testing.T) {
+	// Independent of boundaryCount by construction: it enumerates the same four
+	// families and lets a set absorb whatever coincides, where boundaryCount
+	// predicts the coincidences arithmetically. Two spellings of one definition,
+	// and the disagreement is the finding.
+	boundarySet := func(span string) int {
+		at := map[int]bool{0: true, len(span): true}
+		for i := 0; i < len(span); i++ {
+			if span[i] == '\n' {
+				at[i] = true
+				at[i+1] = true
+			}
+		}
+		return len(at)
+	}
+	const maxLen = 14 // 2^15-1 = 32767 spans; the whole sweep runs in well under a second.
+	span := make([]byte, 0, maxLen)
+	var walk func(n int)
+	checked, withRunOfThree := 0, 0
+	walk = func(n int) {
+		s := string(span)
+		got, terminators, adjacent := boundaryCount(s)
+		if want := boundarySet(s); got != want {
+			t.Fatalf("boundaryCount(%q) = %d, where the boundary set holds %d (%d terminator(s), %d adjacent)",
+				s, got, want, terminators, adjacent)
+		}
+		checked++
+		// A RUN of three, asked for literally. `adjacent >= 2` is NOT that shape:
+		// "\n\na\n\n" holds two DISJOINT pairs and no run, so a counter spelled that
+		// way would be published under a name and a number it does not hold -- the
+		// defect class this whole change is about, committed in the guard against it.
+		if strings.Contains(s, "\n\n\n") {
+			withRunOfThree++
+		}
+		if n == 0 {
+			return
+		}
+		for _, b := range []byte{'a', '\n'} {
+			span = append(span, b)
+			walk(n - 1)
+			span = span[:len(span)-1]
+		}
+	}
+	walk(maxLen)
+	// The domain is asserted too, at a grain that can go red: an enumeration that
+	// silently stopped early would otherwise report agreement about almost nothing,
+	// and "0 mismatches" over an empty domain is the zero that means "did not read".
+	if want := 1<<(maxLen+1) - 1; checked != want {
+		t.Errorf("enumerated %d spans where every string over {'a','\\n'} up to %d bytes is %d", checked, maxLen, want)
+	}
+	if withRunOfThree == 0 {
+		t.Error("no enumerated span holds three terminators in a row, so this says nothing about adjacency above multiplicity one")
+	}
+	t.Logf("%d spans checked, %d of them holding a run of three or more terminators", checked, withRunOfThree)
+}
+
 func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
-	refusing, cuts := 0, 0
+	refusing, maxAdjacent := 0, 0
 	for _, c := range oracleCases() {
 		span := bulletSpan(c.doc, oracleWitness)
-		if namesTheWholeNumber(span, "600000", "ms") {
+		// Which rows get swept is decided by the TABLE, and the span is checked
+		// against it row by row. Selecting on the span instead, and comparing the
+		// two COUNTS at the end, is a proxy: two rows misread in opposite
+		// directions leave the totals equal, and the row this check exists for is
+		// then the unswept one. Named per row, they cannot cancel.
+		if got := namesTheWholeNumber(span, "600000", "ms"); got != c.want {
+			t.Errorf("%s: the span reads %v where the table owes %v, so this check would sweep the wrong rows: %q",
+				c.why, got, c.want, span)
+		}
+		if c.want {
 			continue
 		}
 		refusing++
+		here := 0
 		for i := 0; i <= len(span); i++ {
-			if i != 0 && i != len(span) && span[i-1] != '\n' {
+			atBoundary := i == 0 || i == len(span) ||
+				span[i-1] == '\n' || // the start of a line: where the NEXT span begins
+				span[i] == '\n' // the terminator's own index: where bulletSpan cuts
+			if !atBoundary {
 				continue
 			}
-			cuts++
+			here++
 			if namesTheWholeNumber(span[:i], "600000", "ms") {
 				t.Errorf("%s: the span cut at byte %d names a timeout the whole span refuses: %q of %q",
 					c.why, i, span[:i], span)
 			}
 		}
-	}
-	owed := 0
-	for _, c := range oracleCases() {
-		if !c.want {
-			owed++
+		want, terminators, adjacent := boundaryCount(span)
+		if adjacent > maxAdjacent {
+			maxAdjacent = adjacent
+		}
+		if here != want {
+			t.Errorf("%s: cut %d boundaries of a %d-byte span holding %d terminator(s), %d of them adjacent, where its own shape implies %d",
+				c.why, here, len(span), terminators, adjacent, want)
 		}
 	}
-	if refusing != owed || cuts < refusing {
-		t.Fatalf("the check read %d refusing spans at %d cuts, where the table owes %d: it asserts less than it says",
-			refusing, cuts, owed)
+	// A loop that iterates nothing passes, so the table is asked to owe something.
+	// It owes it row by row above rather than by a total here: `refusing` is now
+	// the count of `false` rows by construction, and a clause true by construction
+	// reads as a bound while bounding nothing -- the defect this test was reopened
+	// for.
+	if refusing == 0 {
+		t.Fatalf("the table builds no refusing span, so this check read nothing: it asserts less than it says")
+	}
+	// And the adjacency term is EXERCISED, not merely written: without a swept
+	// span holding two terminators in a row, `adjacent` is zero everywhere and the
+	// arithmetic above is the arithmetic that was wrong, passing for want of a
+	// counterexample. That is how the second spelling stayed green -- the only
+	// shape that falsifies it sits on a `true` row.
+	//
+	// It asks for TWO, not for one. At multiplicity one, `adjacent` and a boolean
+	// "this span has an adjacent pair" are the same integer, so a flag-instead-of-
+	// count spelling survives a table that only ever reaches one -- which is what
+	// this guard let through when it asked for `> 0`. Three terminators in a row
+	// separate them: `adjacent` is 2 where a flag is 1. Drop the TWO-blank-line row
+	// and this goes red naming the multiplicity that went missing.
+	//
+	// It reads a MAX, so it is blind to the one-blank-line row: drop that one
+	// instead and this stays green at 2. This line therefore says nothing about
+	// that row. What visits it is the oracle read and the count comparison inside
+	// the loop, each named per row; whether anything needs that row ALONE is a
+	// different measurement, and is not claimed here.
+	if maxAdjacent < 2 {
+		t.Errorf("the most adjacent terminators any swept span holds is %d, so the adjacency term is not distinguished "+
+			"from a boolean flag: it takes a span holding TWO adjacent pairs to tell 2 from 1, which in this table is "+
+			"the row carrying three terminators in a row", maxAdjacent)
 	}
 	// ⛔ The counterexample the line-boundary quantification exists for. If a cut
 	// mid-word ever stopped turning this span into a passing one, the paragraph
