@@ -2,6 +2,126 @@
 
 ## Unreleased
 
+- ⛔ **`claim --wait D` is refused, as soon as the flags are read and before the
+  claims directory is opened, for any `D` at or past ten minutes — the turn that
+  would do the waiting is killed before it.** The waiting happens inside one tool
+  call, and that call is killed at 10m, so a longer wait never reports: three
+  recorded waits, of 45m, 32m and 60m, across two sessions on the night of
+  2026-11-22, were each dropped once the transcript had been silent past the
+  12-minute grace (measured: 12m9s, 12m0s, 12m2s), every one of them losing its
+  place in line in silence. The refusal names the ceiling and prints a recipe
+  that fits (`--wait 9m`) **and the timeout that recipe needs**: ten minutes is
+  the *maximum* the tool allows, not what it gives you, and its default of two
+  minutes kills a nine-minute wait a fifth of the way in — under the ceiling is
+  not yet inside the turn, and a recipe that omitted the timeout handed back the
+  very defect it was issued against
+  (`TestTheRecipeNamesTheTimeoutItsWaitNeeds`). It is unconditional: a caller with no such kill loses
+  a wait that would have worked, which is the fail-closed side of the trade — a
+  refusal is read, a silent drop is not. `claim --wait` in the background is
+  refused by the same reasoning (v0.12.0), so both halves now hold. (#75)
+
+- **The documentation is held to the ceiling by a test, not by attention.** The
+  first oracle read the program's Go strings, and the README is not one: the
+  worked example under the `--wait` heading prescribed `--wait 30m`, refused by
+  the guard the same commit adds.
+  `TestTheDocumentationPrescribesExactlyTheWaitTheProgramDoes` now scans
+  README.md and this file by *code unit* — fenced and indented blocks (lines
+  joined, so a wrapped command is one unit) and inline spans — for every
+  spelling the flag parser accepts (`-wait`/`--wait`, value after an `=` or a
+  run of blanks, the hyphens starting a word), and fails any duration at or past
+  the ceiling. A trailing `\` is a line continuation, not a value, so a command
+  wrapped *at* the flag is still one unit. A value that does not begin with a digit, a sign or a
+  decimal point is a metavariable, by `time.ParseDuration`'s own grammar, and
+  prescribes nothing — the undressing that strips quotes and closers is
+  asymmetric for that reason, since trimming `.` off the front turns the refused
+  `.5h` into `5h` and reports nothing at all. Its sensitivity is established
+  first, on a fixture carrying the defect in eight shapes beside four negatives,
+  and each file names a command the scan must reach: a scan that reads nothing
+  reports zero and reads as a pass.
+
+- **The timeout the README hands the reader is derived from the ceiling too.**
+  `600000` had been written into README.md by hand, bound to nothing, while the
+  program computes the same figure from `foregroundWaitCeiling` — change the
+  constant and every message the program prints follows, leaving the document to
+  teach the stale number. That is the defect class of this whole change, in the
+  document instead of the code, so it is closed the same way:
+  `TestTheDocumentNamesTheSameTimeoutAsTheProgram` reads README.md, requires the
+  bullet the number lives in (a check that cannot find what it checks proves
+  nothing), and compares the text against
+  `strconv.FormatInt(foregroundWaitCeiling.Milliseconds(), 10)`.
+
+- **And the wait it hands out is derived too, compared as a duration.** "Under
+  the ceiling" left the document free to drift: set `prescribedWait` to 8m and
+  the whole suite stayed green while README.md went on handing out `--wait 9m`
+  in three places — the same loose number as the timeout, one quantity over.
+  `TestTheDocumentationPrescribesExactlyTheWaitTheProgramDoes` — renamed from
+  `…FitsInTheTurn`, which named the old, weaker contract — now requires every
+  prescription it reads to EQUAL `prescribedWait`, and compares durations rather
+  than text: the program spells it `9m0s` and the document `9m`, so a textual
+  check would fail on correct documentation and invite its own deletion.
+
+- **What the recipe does *not* cover is written down.** The chain it prescribes
+  budgets nine of its ten minutes for the wait, so it fits only work of under a
+  minute: a lease granted late leaves the work killed mid-way and `release`
+  unrun, held until the 15-minute idle grace takes it. The README now says so,
+  and says what to do instead — claim as the whole command, read that it
+  succeeded, then work and release in the calls that follow, since the lease
+  outlives the command that took it — it lives by its `--ttl` (45 minutes by
+  default, `main.go:861`) and the 15-minute idle grace, not by the process.
+
+- **The two document checks are held to the bullet and to the whole number.**
+  Read against the whole file, the timeout check passed on a bullet that taught
+  no timeout at all with the digits parked six bullets away; and
+  `strings.Contains` has no digit boundary, so `1600000 ms` — ten times the
+  ceiling — read as a match for `600000`. The span now ends where the bullet's
+  own block ends — at a blank line, or at the next line that opens a block of
+  CommonMark's (`opensABlock`, with `isAListMarker`, `isThematicBreak` and
+  `isSetextUnderline`) — and a match counts only where the byte in front of the
+  digits is one no reader spelling a single number could have written there
+  (`belongsToANumber`). Both reproduced before the fix. Two
+  statements the code contradicts were corrected in the same pass: the lease is
+  not "held by the turn" (above), and `--wait` is refused *at* ten minutes as
+  well as past it, which the heading said as "beyond".
+
+- **And that oracle is measured, on shapes the real file cannot exhibit.** Its
+  first form ended the span at the next `\n- `, which reads as "the next bullet
+  **wherever it is**": a heading between, a `*` marker, or the deletion of
+  whichever bullet happens to follow the witness each let the number back
+  outside — and with no later list anywhere, `strings.Index` answered -1 and the
+  span became the whole remainder, the hole the check was written to close. Its
+  second form glued the unit to the digits, so the line wrap, a backtick span, a
+  non-breaking space and `600000ms` all read as *wrong documentation*: red on a
+  correct file is how a check gets deleted. `bulletSpan` and
+  `namesTheWholeNumber` are now named functions held by
+  `TestTheTimeoutOracleReadsTheBulletAndTheWholeNumber`, a table of documents
+  that prescribe this timeout beside documents that mislead the reader about it.
+  Every arm of it was measured the same way — the code it replaced put back, the
+  rows that turn red counted and named — several of them red *on documentation
+  that is correct*, which is how a check gets deleted by the next reader. The
+  counts live in the commit message, beside the diff that produced them, and not
+  in this file: a number written in prose, bound to nothing, is the very defect
+  this entry is about. The measurement also answers for itself: two arms held
+  **no row at all** when the table was first run against them — the `)` marker of
+  an ordered list and the `~` spelling of a fence — so the claim that no arm is
+  decoration was true of the code and false of the table, and the cure was rows,
+  not a smaller rule. One guard was removed instead: a right edge keyed on
+  *digits*, which can never fire, no digit being able to follow a separator.
+
+- **The unit is a word, and a word has two edges.** `strings.HasPrefix` asked
+  whether the next word *begins* with the unit, so `600000 msync calls` and
+  `600000 mseconds` — neither of them this timeout — read as correct
+  documentation. What follows the unit must separate, by the same closed set the
+  left edge already asks about; and the unit is the spelling the program prints,
+  not a synonym of it, so `600000 milliseconds` reads false rather than inviting
+  a table of synonyms, which is the enumeration this whole check refuses.
+  Over-approximating a block opener is licensed by the direction of its error —
+  an early end can never make the check *pass* on a document that misleads — and
+  that is now a test rather than a sentence, over every refusing document of the
+  table at every cut an opener can make. Quantified over **line starts**, not
+  bytes: a cut in the middle of a word leaves a prefix that names the timeout
+  while the whole span refuses it, which the first spelling of the test proved
+  before the property was stated correctly.
+
 ## v0.21.0 - 2026-12-13
 
 - CI: `vulngate`'s flags are spelled with two dashes (`--go`) at both call sites,

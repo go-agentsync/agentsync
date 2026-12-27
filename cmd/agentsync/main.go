@@ -860,8 +860,10 @@ func claim(args []string) error {
 	fs := newFlags("claim")
 	ttl := fs.Duration("ttl", 45*time.Minute, "how long before anyone may take it")
 	note := fs.String("note", "", "what you are doing, for the next session to read")
-	wait := fs.Duration("wait", 0, "keep asking until the holder's lease lapses, up to this long, first come first served; "+
-		"a wait for an organisation overtaken for 2m by claims on its repositories then holds them back (at most 45m more) until its turn")
+	wait := fs.Duration("wait", 0, fmt.Sprintf("keep asking until the holder's lease lapses, up to this long, first come first served, "+
+		"and under %s because the turn running it is killed there; "+
+		"a wait for an organisation overtaken for 2m by claims on its repositories then holds them back (at most 45m more) until its turn",
+		foregroundWaitCeiling))
 	every := fs.Duration("every", 15*time.Second, "how often to ask again while --wait is set")
 	keep := fs.String("keep-lease", "", "why the lease must survive a successful ghmerge/ghrelease (otherwise it is released by them)")
 	// Flags anywhere, because `claim o/r --note "..."` is what a hand reaches
@@ -889,6 +891,27 @@ func claim(args []string) error {
 	if *wait > 0 && len(resources) != 1 {
 		return fmt.Errorf("--wait takes exactly one resource, got %d: waiting for several would leave you "+
 			"holding the ones that freed while still blocked on the rest", len(resources))
+	}
+	// ⛔ A WAIT LONGER THAN ITS OWN TURN IS NOT A LONG WAIT, IT IS NO WAIT. The
+	// tool running this command is killed at foregroundWaitCeiling; past that the
+	// wait never reaches its deadline, never reports, and the place in line
+	// lapses placeGrace later -- while the session that typed it goes on
+	// believing it is queued, on a lease that has meanwhile changed holder. The
+	// cost is never the lost wait: it is the minutes spent trusting a queue that
+	// does not exist. Refused HERE, as soon as the flags are read and before
+	// store() is even opened, because an impossible wait must cost nothing to
+	// discover.
+	//
+	// The gate already refuses `claim --wait` in the background (see
+	// backgroundWaitRefusal); this is its foreground half, and the two now read
+	// the same constant.
+	if *wait >= foregroundWaitCeiling {
+		return fmt.Errorf("--wait %s does not fit in the turn that would do the waiting: the tool running this command "+
+			"is killed at %s, so the wait never reaches its deadline, nothing reports back, and your place in line "+
+			"lapses while you believe you are queued.\n"+
+			"Wait inside one turn: %s (repeat it if the holder has not finished), or leave word and come back: "+
+			"agentsync tell %s \"<what you need>\" -- a message outlives the session that sent it, a wait does not.",
+			*wait, foregroundWaitCeiling, waitRecipe(resources[0]), resources[0])
 	}
 	if *every <= 0 {
 		return errors.New("--every must be positive: a zero interval is a busy loop, not a wait")
