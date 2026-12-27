@@ -1197,10 +1197,11 @@ func boundaryCount(span string) (count, terminators, adjacent int) {
 //
 // Both reviewers of this change proved boundaryCount's arithmetic by brute force
 // -- every string over {'a', '\n'}, one up to length 14 and one up to 15, zero
-// mismatches -- each in its own clone, outside this repository. The strongest
-// proof of the whole round therefore existed only in two reports: an argument
-// that lives in one head is not a check, which is the complaint this very test
-// was reopened for.
+// mismatches -- one in a separate clone, one in a detached worktree of this
+// repository, as an untracked file. Neither ran where this suite runs, so the
+// strongest proof of the whole round reached this branch in no form but two
+// reports: an argument that lives in one head is not a check, which is the
+// complaint this very test was reopened for.
 //
 // It also reaches the two terms the table cannot reach. `span[0] != '\n'` is
 // UNEXERCISABLE from oracleCases(): bulletSpan opens every span on the witness,
@@ -1326,12 +1327,14 @@ func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
 	// and this goes red naming the multiplicity that went missing.
 	//
 	// It reads a MAX, so it is blind to the one-blank-line row: drop that one
-	// instead and this stays green at 2. That row is held by the per-row count
-	// comparison above, not by this line, and saying otherwise here would be one
-	// more sentence the code beside it does not perform.
+	// instead and this stays green at 2. This line therefore says nothing about
+	// that row. What visits it is the oracle read and the count comparison inside
+	// the loop, each named per row; whether anything needs that row ALONE is a
+	// different measurement, and is not claimed here.
 	if maxAdjacent < 2 {
 		t.Errorf("the most adjacent terminators any swept span holds is %d, so the adjacency term is not distinguished "+
-			"from a boolean flag: a span with three terminators in a row is what tells 2 from 1", maxAdjacent)
+			"from a boolean flag: it takes a span holding TWO adjacent pairs to tell 2 from 1, which in this table is "+
+			"the row carrying three terminators in a row", maxAdjacent)
 	}
 	// ⛔ The counterexample the line-boundary quantification exists for. If a cut
 	// mid-word ever stopped turning this span into a passing one, the paragraph
