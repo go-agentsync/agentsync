@@ -1032,6 +1032,7 @@ func oracleCases() []oracleCase {
 		{"a table row indented under the bullet, which is part of the item", w + " ask for a timeout\n  | 600000 | ms |\n- next\n", true},
 		{"parked in the NEXT bullet", w + " ask for a timeout\n- next: 600000 ms\n", false},
 		{"parked in the next bullet, past a blank line inside this one", w + " ask for a timeout\n\n  more of the item\n- next: 600000 ms\n", false},
+		{"parked in the next bullet, past TWO blank lines inside this one", w + " ask for a timeout\n\n\n  more of the item\n- next: 600000 ms\n", false},
 		{"parked in the next bullet, written with a `+` marker", w + " ask for a timeout\n+ next: 600000 ms\n", false},
 		{"parked in a numbered list after the bullet", w + " ask for a timeout\n1. next: 600000 ms\n", false},
 		{"parked in a fenced block after the bullet", w + " ask for a timeout\n```\n600000 ms\n```\n", false},
@@ -1150,8 +1151,116 @@ func TestTheTimeoutOracleReadsTheBulletAndTheWholeNumber(t *testing.T) {
 // rather than asserted of itself. A count derived from the table's own shapes
 // can be wrong twice over; that it CAN is the whole difference from the clause
 // it replaces.
+// boundaryCount is how many distinct byte offsets the sweep below must examine
+// for `span`, derived from the span's own shape rather than from the loop that
+// walks it. It also returns the two figures a failure needs to be readable.
+//
+// The boundaries are {0} union {len(span)} union T union {t+1 : t in T}, where T
+// holds the terminator indices. T and T+1 OVERLAP, exactly on the adjacent
+// terminators: at a t whose successor byte is also a terminator, "the byte after
+// t" and "the index of the next terminator" are the same integer. So they
+// contribute 2*len(T) - adjacent, index 0 is one more unless the span opens on a
+// terminator, and len(span) one more unless it ends on one. An EMPTY span has
+// neither -- its end IS index 0.
+//
+// strings.Count cannot supply `adjacent`: it does not overlap, and "\n\n\n"
+// holds two adjacent pairs where Count(span, "\n\n") reads one.
+//
+// It is a named function so that TestTheBoundaryCountIsTheBoundarySetOnEverySpan
+// can hold it against an independently written set, over every span shape rather
+// than over the handful the table happens to build.
+func boundaryCount(span string) (count, terminators, adjacent int) {
+	for i := 0; i < len(span); i++ {
+		if span[i] != '\n' {
+			continue
+		}
+		terminators++
+		if i+1 < len(span) && span[i+1] == '\n' {
+			adjacent++
+		}
+	}
+	if len(span) == 0 {
+		return 1, 0, 0
+	}
+	count = 2*terminators - adjacent
+	if span[0] != '\n' {
+		count++
+	}
+	if span[len(span)-1] != '\n' {
+		count++
+	}
+	return count, terminators, adjacent
+}
+
+// TestTheBoundaryCountIsTheBoundarySetOnEverySpan brings into the repository the
+// evidence that was strongest and lived outside it.
+//
+// Both reviewers of this change proved boundaryCount's arithmetic by brute force
+// -- every string over {'a', '\n'} up to length 15, zero mismatches -- each in a
+// throwaway clone, which each then deleted. The strongest proof of the whole
+// round therefore existed only in two reports: an argument that lives in one
+// head is not a check, which is the complaint this very test was reopened for.
+//
+// It also reaches the two terms the table cannot reach. `span[0] != '\n'` is
+// UNEXERCISABLE from oracleCases(): bulletSpan opens every span on the witness,
+// which starts with '-', so no table row can ever falsify that clause. Here half
+// the domain opens on a terminator. The arithmetic is held against a set built
+// the naive way -- insert, let the map collapse the duplicates, count -- so the
+// overlap boundaryCount reasons about is something the oracle never has to know.
+func TestTheBoundaryCountIsTheBoundarySetOnEverySpan(t *testing.T) {
+	// Independent of boundaryCount by construction: it enumerates the same four
+	// families and lets a set absorb whatever coincides, where boundaryCount
+	// predicts the coincidences arithmetically. Two spellings of one definition,
+	// and the disagreement is the finding.
+	boundarySet := func(span string) int {
+		at := map[int]bool{0: true, len(span): true}
+		for i := 0; i < len(span); i++ {
+			if span[i] == '\n' {
+				at[i] = true
+				at[i+1] = true
+			}
+		}
+		return len(at)
+	}
+	const maxLen = 14 // 2^15-1 = 32767 spans; the whole sweep runs in well under a second.
+	span := make([]byte, 0, maxLen)
+	var walk func(n int)
+	checked, withRun := 0, 0
+	walk = func(n int) {
+		s := string(span)
+		got, terminators, adjacent := boundaryCount(s)
+		if want := boundarySet(s); got != want {
+			t.Fatalf("boundaryCount(%q) = %d, where the boundary set holds %d (%d terminator(s), %d adjacent)",
+				s, got, want, terminators, adjacent)
+		}
+		checked++
+		if adjacent >= 2 {
+			withRun++
+		}
+		if n == 0 {
+			return
+		}
+		for _, b := range []byte{'a', '\n'} {
+			span = append(span, b)
+			walk(n - 1)
+			span = span[:len(span)-1]
+		}
+	}
+	walk(maxLen)
+	// The domain is asserted too, at a grain that can go red: an enumeration that
+	// silently stopped early would otherwise report agreement about almost nothing,
+	// and "0 mismatches" over an empty domain is the zero that means "did not read".
+	if want := 1<<(maxLen+1) - 1; checked != want {
+		t.Errorf("enumerated %d spans where every string over {'a','\\n'} up to %d bytes is %d", checked, maxLen, want)
+	}
+	if withRun == 0 {
+		t.Error("no enumerated span holds three terminators in a row, so this says nothing about adjacency above multiplicity one")
+	}
+	t.Logf("%d spans checked, %d of them holding a run of three or more terminators", checked, withRun)
+}
+
 func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
-	refusing, withAdjacent := 0, 0
+	refusing, maxAdjacent := 0, 0
 	for _, c := range oracleCases() {
 		span := bulletSpan(c.doc, oracleWitness)
 		// Which rows get swept is decided by the TABLE, and the span is checked
@@ -1181,38 +1290,9 @@ func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
 					c.why, i, span[:i], span)
 			}
 		}
-		// The boundaries are {0} union {len(span)} union T union {t+1 : t in T},
-		// where T holds the terminator indices. T and T+1 OVERLAP, exactly on the
-		// adjacent terminators: at a t whose successor byte is also a terminator,
-		// "the byte after t" and "the index of the next terminator" are the same
-		// integer. So they contribute 2*len(T) - adjacent, index 0 is one more
-		// unless the span opens on a terminator, and len(span) one more unless it
-		// ends on one. An EMPTY span has neither -- its end IS index 0 -- and it is
-		// the witness-absent row, on which this clause went red the first time it
-		// was written. strings.Count cannot supply `adjacent`: it does not overlap,
-		// and "\n\n\n" holds two adjacent pairs where Count(span, "\n\n") reads one.
-		terminators, adjacent := 0, 0
-		for i := 0; i < len(span); i++ {
-			if span[i] != '\n' {
-				continue
-			}
-			terminators++
-			if i+1 < len(span) && span[i+1] == '\n' {
-				adjacent++
-			}
-		}
-		if adjacent > 0 {
-			withAdjacent++
-		}
-		want := 1
-		if len(span) > 0 {
-			want = 2*terminators - adjacent
-			if span[0] != '\n' {
-				want++
-			}
-			if span[len(span)-1] != '\n' {
-				want++
-			}
+		want, terminators, adjacent := boundaryCount(span)
+		if adjacent > maxAdjacent {
+			maxAdjacent = adjacent
 		}
 		if here != want {
 			t.Errorf("%s: cut %d boundaries of a %d-byte span holding %d terminator(s), %d of them adjacent, where its own shape implies %d",
@@ -1231,11 +1311,17 @@ func TestNoEarlierEndOfASpanReadsATimeoutTheWholeSpanRefuses(t *testing.T) {
 	// span holding two terminators in a row, `adjacent` is zero everywhere and the
 	// arithmetic above is the arithmetic that was wrong, passing for want of a
 	// counterexample. That is how the second spelling stayed green -- the only
-	// shape that falsifies it sits on a `true` row. Delete the refusing twin from
-	// the table and this says so, instead of going quiet.
-	if withAdjacent == 0 {
-		t.Error("no swept span holds two adjacent terminators, so the adjacency correction is never exercised: " +
-			"the count would pass with that term removed, which is the spelling two reviewers measured wrong")
+	// shape that falsifies it sits on a `true` row.
+	//
+	// It asks for TWO, not for one. At multiplicity one, `adjacent` and a boolean
+	// "this span has an adjacent pair" are the same integer, so a flag-instead-of-
+	// count spelling survives a table that only ever reaches one -- which is what
+	// this guard let through when it asked for `> 0`. Three terminators in a row
+	// separate them: `adjacent` is 2 where a flag is 1. Drop either refusing row
+	// with a blank line and this says which multiplicity went missing.
+	if maxAdjacent < 2 {
+		t.Errorf("the most adjacent terminators any swept span holds is %d, so the adjacency term is not distinguished "+
+			"from a boolean flag: a span with three terminators in a row is what tells 2 from 1", maxAdjacent)
 	}
 	// ⛔ The counterexample the line-boundary quantification exists for. If a cut
 	// mid-word ever stopped turning this span into a passing one, the paragraph
